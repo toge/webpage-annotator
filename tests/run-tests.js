@@ -184,6 +184,26 @@ const loadJsYaml = () => {
   return jsyaml;
 };
 
+const createConfigEnv = (jsyaml) => {
+  const mockWindow = { jsyaml };
+  const mockDocument = {
+    createDocumentFragment: () => new MockDocumentFragment(),
+    createElement: (tag) => new MockElement(tag),
+  };
+  const mockCSS = {
+    supports: (_prop, value) => /^#[0-9a-fA-F]{3,6}$/.test(value) || value === "red" || value === "blue",
+  };
+
+  const source = readTextFile("config.js");
+  const fn = new Function("window", "document", "CSS", source);
+  fn(mockWindow, mockDocument, mockCSS);
+
+  return {
+    window: mockWindow,
+    config: mockWindow.__webpageAnnotatorConfig,
+  };
+};
+
 const createSidepanelEnv = (
   jsyaml,
   sentMessages = [],
@@ -407,6 +427,382 @@ const test = (name, fn) => {
 };
 
 const jsyaml = loadJsYaml();
+
+// --- config.js: parseAndValidateConfig / matching / selection ---
+
+const makeSinglePageYaml = ({
+  versionLine = 'version: "1.0"',
+  pageLines = [],
+  rulesetLines = [],
+  rulesLines = ['          - selector: "a"'],
+} = {}) =>
+  [
+    ...(versionLine !== null ? [versionLine] : []),
+    "pages:",
+    '  - name: "テストページ"',
+    '    url_pattern: "https://example\\\\.com/area"',
+    ...pageLines,
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    ...rulesetLines,
+    "        rules:",
+    ...rulesLines,
+  ].join("\n");
+
+test("config: DEFAULT_YAML がエラー・警告なしで正常にパースでき複数ルールセットを持つ", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(config.SUPPORTED_VERSION, "1.0", "SUPPORTED_VERSION は '1.0' であるべき");
+  const parsed = config.parseAndValidateConfig(config.DEFAULT_YAML);
+  assertEqual(parsed.version, "1.0", "version は '1.0' であるべき");
+  assertEqual(parsed.pages.length >= 1, true, "pages は 1 件以上あるべき");
+  assertEqual(parsed.pages[0].rulesets.length >= 2, true, "デフォルトページは 2 件以上の rulesets を持つべき");
+  for (const rs of parsed.pages[0].rulesets) {
+    assertEqual(rs.warnings.length, 0, `DEFAULT_YAML の ${rs.name} に警告はないべき`);
+  }
+});
+
+test("config: version は文字列 '1.0' とクォートなし数値 1.0 をともに '1.0' として受理する", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const resStr = config.parseAndValidateConfig(makeSinglePageYaml({ versionLine: 'version: "1.0"' }));
+  assertEqual(resStr.version, "1.0", "文字列 '1.0' が受理されるべき");
+
+  const resNum = config.parseAndValidateConfig(makeSinglePageYaml({ versionLine: "version: 1.0" }));
+  assertEqual(resNum.version, "1.0", "数値 1.0 が '1.0' として受理されるべき");
+});
+
+for (const [label, versionLine] of [
+  ["未指定", null],
+  ["null", "version:"],
+  ["文字列 '2.0'", 'version: "2.0"'],
+  ["文字列 '1'", 'version: "1"'],
+  ["数値 2", "version: 2"],
+  ["数値 1.1", "version: 1.1"],
+  ["真偽値 true", "version: true"],
+  ["配列", 'version: ["1.0"]'],
+  ["オブジェクト", "version: {}"],
+]) {
+  test(`config: 不正な version (${label}) はエラーで中断する`, () => {
+    const { config } = createConfigEnv(jsyaml);
+    assertThrows(
+      () => config.parseAndValidateConfig(makeSinglePageYaml({ versionLine })),
+      '\'version\' には "1.0" を指定してください。',
+      `不正な version (${label}) はエラーを投げるべき`
+    );
+  });
+}
+
+test("config: pages 未指定・非配列・空配列・非オブジェクトはエラーで中断する", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertThrows(
+    () => config.parseAndValidateConfig('version: "1.0"\n'),
+    "'pages' は配列で指定してください。",
+    "pages 未指定はエラーであるべき"
+  );
+  assertThrows(
+    () => config.parseAndValidateConfig('version: "1.0"\npages: {}\n'),
+    "'pages' は配列で指定してください。",
+    "pages 非配列はエラーであるべき"
+  );
+  assertThrows(
+    () => config.parseAndValidateConfig('version: "1.0"\npages: []\n'),
+    "'pages' には 1 件以上のページ定義を指定してください。",
+    "pages 空配列はエラーであるべき"
+  );
+  assertThrows(
+    () => config.parseAndValidateConfig('version: "1.0"\npages:\n  - "invalid"\n'),
+    "ページ #1: オブジェクトで指定してください。",
+    "page 非オブジェクトはエラーであるべき"
+  );
+});
+
+test("config: page の name・url_pattern の必須チェックと正規表現検証", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        'version: "1.0"\npages:\n  - name: "   "\n    url_pattern: ".*"\n    rulesets:\n      - name: "rs"\n        rules:\n          - selector: "a"\n'
+      ),
+    "ページ #1: 'name' は空でない文字列で指定してください。",
+    "空白のみの page name はエラーであるべき"
+  );
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        'version: "1.0"\npages:\n  - name: "一覧"\n    url_pattern: ""\n    rulesets:\n      - name: "rs"\n        rules:\n          - selector: "a"\n'
+      ),
+    'ページ "一覧": \'url_pattern\' は空でない文字列で指定してください。',
+    "空の url_pattern はエラーであるべき"
+  );
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        'version: "1.0"\npages:\n  - name: "一覧"\n    url_pattern: "[unclosed"\n    rulesets:\n      - name: "rs"\n        rules:\n          - selector: "a"\n'
+      ),
+    'ページ "一覧": \'url_pattern\' の正規表現が不正です',
+    "不正な正規表現 url_pattern はエラーであるべき"
+  );
+});
+
+test("config: rulesets の必須チェック・同一ページ内重複エラー・別ページ同名許可", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        'version: "1.0"\npages:\n  - name: "一覧"\n    url_pattern: ".*"\n    rulesets: []\n'
+      ),
+    'ページ "一覧": \'rulesets\' には 1 件以上のルールセットを指定してください。',
+    "空の rulesets はエラーであるべき"
+  );
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        [
+          'version: "1.0"',
+          "pages:",
+          '  - name: "一覧"',
+          '    url_pattern: ".*"',
+          "    rulesets:",
+          '      - name: "画面構成"',
+          "        rules:",
+          '          - selector: "a"',
+          '      - name: " 画面構成 "',
+          "        rules:",
+          '          - selector: "button"',
+        ].join("\n")
+      ),
+    'ページ "一覧": ルールセット名 "画面構成" が重複しています。',
+    "同一ページ内でトリム後に一致する ruleset 名は重複エラーであるべき"
+  );
+
+  const validMultiPage = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "ページA"',
+      '    url_pattern: "/a"',
+      "    rulesets:",
+      '      - name: "画面構成"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "ページB"',
+      '    url_pattern: "/b"',
+      "    rulesets:",
+      '      - name: "画面構成"',
+      "        rules:",
+      '          - selector: "button"',
+    ].join("\n")
+  );
+  assertEqual(validMultiPage.pages.length, 2, "別ページ間で同名 ruleset は許容されるべき");
+});
+
+test("config: startNumber / numberingMode / rounded は page を既定とし ruleset で個別上書き・null 継承できる", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "デフォルトページ"',
+    '    url_pattern: "/default"',
+    "    rulesets:",
+    '      - name: "既定"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "継承ページ"',
+    '    url_pattern: "/area"',
+    "    startNumber: 5",
+    '    numberingMode: "perRule"',
+    "    rounded: true",
+    "    rulesets:",
+    '      - name: "継承のみ"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "null継承"',
+    "        startNumber:",
+    "        numberingMode:",
+    "        rounded:",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "個別上書き"',
+    "        startNumber: 0",
+    '        numberingMode: "global"',
+    "        rounded: false",
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const parsed = config.parseAndValidateConfig(yamlText);
+  const defaultRs = parsed.pages[0].rulesets[0];
+  assertEqual(defaultRs.startNumber, 1, "全体デフォルト startNumber は 1");
+  assertEqual(defaultRs.numberingMode, "global", "全体デフォルト numberingMode は global");
+  assertEqual(defaultRs.rounded, false, "全体デフォルト rounded は false");
+
+  const [inherited, nullInherited, overridden] = parsed.pages[1].rulesets;
+  assertEqual(inherited.startNumber, 5, "page の startNumber が継承されるべき");
+  assertEqual(inherited.numberingMode, "perRule", "page の numberingMode が継承されるべき");
+  assertEqual(inherited.rounded, true, "page の rounded が継承されるべき");
+
+  assertEqual(nullInherited.startNumber, 5, "ruleset の startNumber: null は page 値を継承するべき");
+  assertEqual(nullInherited.numberingMode, "perRule", "ruleset の numberingMode: null は page 値を継承するべき");
+  assertEqual(nullInherited.rounded, true, "ruleset の rounded: null は page 値を継承するべき");
+
+  assertEqual(overridden.startNumber, 0, "ruleset の startNumber: 0 で上書きできるべき");
+  assertEqual(overridden.numberingMode, "global", "ruleset の numberingMode: global で上書きできるべき");
+  assertEqual(overridden.rounded, false, "ruleset の rounded: false で上書きできるべき");
+});
+
+test("config: page / ruleset レベルの不正オプションおよび rule の不正 prefix / suffix / text は箇所付きエラーで中断する", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertThrows(
+    () => config.parseAndValidateConfig(makeSinglePageYaml({ pageLines: ["    startNumber: -1"] })),
+    'ページ "テストページ": \'startNumber\' は 0 以上の整数で指定してください。',
+    "page レベルの不正 startNumber はエラーであるべき"
+  );
+  assertThrows(
+    () => config.parseAndValidateConfig(makeSinglePageYaml({ rulesetLines: ['        numberingMode: "invalid"'] })),
+    'ページ "テストページ" > ルールセット "画面構成説明": \'numberingMode\' は "global" または "perRule" で指定してください。',
+    "ruleset レベルの不正 numberingMode はエラーであるべき"
+  );
+  assertThrows(
+    () => config.parseAndValidateConfig(makeSinglePageYaml({ rulesetLines: ['        rounded: "true"'] })),
+    'ページ "テストページ" > ルールセット "画面構成説明": \'rounded\' は真偽値（true または false）で指定してください。',
+    "ruleset レベルの不正 rounded はエラーであるべき"
+  );
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        makeSinglePageYaml({
+          rulesLines: ['          - selector: "a"', "            text: 123"],
+        })
+      ),
+    'ページ "テストページ" > ルールセット "画面構成説明" > ルール #1: \'text\' は文字列で指定してください。',
+    "rule の不正 text は箇所付きエラーであるべき"
+  );
+});
+
+test("config: 警告はルールセット単位で分離して保持され別ルールセットへ混入しない", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "area一覧"',
+      '    url_pattern: "/area"',
+      "    rulesets:",
+      '      - name: "警告あり"',
+      "        rules:",
+      '          - selector: "[invalid"',
+      '          - selector: "a"',
+      '            color: "not-a-color"',
+      "            padding: -5",
+      '      - name: "警告なし"',
+      "        rules:",
+      '          - selector: "button"',
+      '            prefix: " P- "',
+      '            suffix: " 件"',
+      '            text: ""',
+    ].join("\n")
+  );
+  const [withWarn, clean] = parsed.pages[0].rulesets;
+  assertEqual(withWarn.rules.length, 1, "不正セレクタはスキップされるべき");
+  assertEqual(withWarn.rules[0].color, "#FF3B30", "不正 color はデフォルトにフォールバックするべき");
+  assertEqual(withWarn.rules[0].padding, 0, "不正 padding はデフォルトにフォールバックするべき");
+  assertEqual(withWarn.warnings.length, 3, "警告ありルールセットは 3 件の警告を持つべき");
+  assertEqual(clean.warnings.length, 0, "別ルールセットには警告が混入しないべき");
+  assertEqual(clean.rules[0].prefix, " P- ", "prefix の前後空白が保持されるべき");
+  assertEqual(clean.rules[0].suffix, " 件", "suffix の前後空白が保持されるべき");
+  assertEqual(clean.rules[0].text, null, "空文字 text は null に正規化されるべき");
+});
+
+test("config: normalizeUrlKey はハッシュのみ除去しクエリは保持する", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(
+    config.normalizeUrlKey("http://example.com/area?page=2#section"),
+    "http://example.com/area?page=2",
+    "ハッシュは除去しクエリは保持するべき"
+  );
+  assertEqual(
+    config.normalizeUrlKey("http://example.com/area"),
+    "http://example.com/area",
+    "ハッシュなしURLはそのまま返るべき"
+  );
+  assertEqual(config.normalizeUrlKey(""), null, "空文字は null を返すべき");
+  assertEqual(config.normalizeUrlKey(null), null, "null は null を返すべき");
+  assertEqual(config.normalizeUrlKey(undefined), null, "undefined は null を返すべき");
+});
+
+test("config: findMatchingPage は正規表現の部分一致で評価し複数一致時は先頭ページを優先する", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "area詳細"',
+      '    url_pattern: "http://.*/area\\\\?mode=detail"',
+      "    rulesets:",
+      '      - name: "詳細"',
+      "        rules:",
+      '          - selector: "h1"',
+      '  - name: "area共通"',
+      '    url_pattern: "http://.*/area"',
+      "    rulesets:",
+      '      - name: "共通"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  const detailMatch = config.findMatchingPage(
+    parsed.pages,
+    "http://localhost:8080/area?mode=detail#top"
+  );
+  assertEqual(detailMatch && detailMatch.name, "area詳細", "複数マッチ時は先頭ページを優先するべき");
+
+  const commonMatch = config.findMatchingPage(parsed.pages, "http://localhost:8080/area/list");
+  assertEqual(commonMatch && commonMatch.name, "area共通", "部分一致で2番目のページにマッチするべき");
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://other.example.com/home"),
+    null,
+    "未一致時は null を返すべき"
+  );
+  assertEqual(config.findMatchingPage(parsed.pages, ""), null, "空URL時は null を返すべき");
+});
+
+test("config: resolveSelectedRuleset は保存名一致を優先し未記録・削除時は先頭へフォールバックする", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "area一覧"',
+      '    url_pattern: "/area"',
+      "    rulesets:",
+      '      - name: "画面構成説明"',
+      "        rules:",
+      '          - selector: "a"',
+      '      - name: "操作手順説明"',
+      "        rules:",
+      '          - selector: "button"',
+    ].join("\n")
+  );
+  const page = parsed.pages[0];
+
+  assertEqual(
+    config.resolveSelectedRuleset(page, "操作手順説明").name,
+    "操作手順説明",
+    "保存名が一致すればそのルールセットを返すべき"
+  );
+  assertEqual(
+    config.resolveSelectedRuleset(page, null).name,
+    "画面構成説明",
+    "未記録時は先頭ルールセットを返すべき"
+  );
+  assertEqual(
+    config.resolveSelectedRuleset(page, "削除されたルールセット").name,
+    "画面構成説明",
+    "削除済み名の場合は先頭ルールセットへフォールバックするべき"
+  );
+  assertEqual(config.resolveSelectedRuleset(null, "画面構成説明"), null, "page が null なら null を返すべき");
+});
 
 // --- sidepanel.js: parseAndValidateYaml ---
 
