@@ -83,6 +83,14 @@ class MockElement {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
   }
 
+  get firstChild() {
+    return this.children.length > 0 ? this.children[0] : null;
+  }
+
+  get options() {
+    return this.children.filter((child) => child.tagName === "OPTION");
+  }
+
   appendChild(child) {
     if (child instanceof MockDocumentFragment) {
       for (const fragChild of child.children) {
@@ -94,6 +102,15 @@ class MockElement {
     }
     child.parentNode = this;
     this.children.push(child);
+    return child;
+  }
+
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
     return child;
   }
 
@@ -211,6 +228,9 @@ const createSidepanelEnv = (
   options = {}
 ) => {
   const elements = {
+    "current-page-name": new MockElement("span", { id: "current-page-name", connected: true }),
+    "current-ruleset-name": new MockElement("span", { id: "current-ruleset-name", connected: true }),
+    "ruleset-select": new MockElement("select", { id: "ruleset-select", connected: true }),
     "yaml-input": new MockElement("textarea", { id: "yaml-input", connected: true }),
     "apply-btn": new MockElement("button", { id: "apply-btn", connected: true }),
     "clear-btn": new MockElement("button", { id: "clear-btn", connected: true }),
@@ -255,8 +275,9 @@ const createSidepanelEnv = (
   const storageSets = options.storageSets || [];
   const storageGetGate = options.storageGetGate;
   const storageSetGate = options.storageSetGate;
-  let activeTabUrl = options.tabUrl || "https://example.com/";
-  let activeTabId = options.tabId || 101;
+  const tabQueryGate = options.tabQueryGate;
+  let activeTabUrl = options.tabUrl !== undefined ? options.tabUrl : "https://example.com/";
+  let activeTabId = options.tabId !== undefined ? options.tabId : 101;
 
   const createChromeEvent = () => {
     const listeners = [];
@@ -303,6 +324,9 @@ const createSidepanelEnv = (
     },
     tabs: {
       query: async () => {
+        if (tabQueryGate) {
+          await tabQueryGate();
+        }
         if (options.tabQueryError) {
           throw new Error(options.tabQueryError);
         }
@@ -320,6 +344,10 @@ const createSidepanelEnv = (
     },
   };
 
+  const configSource = readTextFile("config.js");
+  const configFn = new Function("window", "document", "CSS", configSource);
+  configFn(mockWindow, mockDocument, mockCSS);
+
   const source = readTextFile("sidepanel.js");
   const fn = new Function("window", "document", "CSS", "chrome", source);
   fn(mockWindow, mockDocument, mockCSS, mockChrome);
@@ -335,6 +363,7 @@ const createSidepanelEnv = (
       activeTabId = id;
     },
     runTimers,
+    config: mockWindow.__webpageAnnotatorConfig,
     sidepanel: mockWindow.__webpageAnnotatorSidepanel,
   };
 };
@@ -804,449 +833,333 @@ test("config: resolveSelectedRuleset は保存名一致を優先し未記録・�
   assertEqual(config.resolveSelectedRuleset(null, "画面構成説明"), null, "page が null なら null を返すべき");
 });
 
-// --- sidepanel.js: parseAndValidateYaml ---
+// --- sidepanel.js: 単一YAML保存・UI同期・ルールセット切替 ---
 
-test("sidepanel: startNumber 未指定時はデフォルト値 1 を返す", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('rules:\n  - selector: "a"\n');
-  assertEqual(result.startNumber, 1, "startNumber は 1 であるべき");
-  assertEqual(sidepanel.DEFAULT_START_NUMBER, 1, "DEFAULT_START_NUMBER が公開されるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
+const MULTI_PAGE_YAML = [
+  'version: "1.0"',
+  "pages:",
+  '  - name: "area定義一覧ページ"',
+  '    url_pattern: "http://.*/area"',
+  "    startNumber: 5",
+  '    numberingMode: "perRule"',
+  "    rounded: true",
+  "    rulesets:",
+  '      - name: "画面構成説明"',
+  "        rules:",
+  '          - selector: "a"',
+  '            color: "#FF3B30"',
+  '      - name: "操作手順説明"',
+  "        startNumber: 1",
+  '        numberingMode: "global"',
+  "        rules:",
+  '          - selector: "button"',
+  '            color: "#00AA99"',
+  '            prefix: "手順-"',
+  '  - name: "設定ページ"',
+  '    url_pattern: "http://.*/settings"',
+  "    rulesets:",
+  '      - name: "設定項目"',
+  "        rules:",
+  '          - selector: "input"',
+].join("\n");
 
-test("sidepanel: startNumber が null（値なし）のときはデフォルト値 1 を返す", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('startNumber:\nrules:\n  - selector: "a"\n');
-  assertEqual(result.startNumber, 1, "startNumber: null は 1 になるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
-
-test("sidepanel: startNumber: 0 を許容する", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('startNumber: 0\nrules:\n  - selector: "a"\n');
-  assertEqual(result.startNumber, 0, "startNumber は 0 であるべき");
-});
-
-test("sidepanel: startNumber: 10 を許容する", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('startNumber: 10\nrules:\n  - selector: "a"\n');
-  assertEqual(result.startNumber, 10, "startNumber は 10 であるべき");
-});
-
-test("sidepanel: startNumber に Number.MAX_SAFE_INTEGER を許容する", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml(
-    `startNumber: ${Number.MAX_SAFE_INTEGER}\nrules:\n  - selector: "a"\n`
-  );
-  assertEqual(result.startNumber, Number.MAX_SAFE_INTEGER, "MAX_SAFE_INTEGER が許容されるべき");
-});
-
-const invalidYamlCases = [
-  ["負数 (-1)", "startNumber: -1"],
-  ["小数 (1.5)", "startNumber: 1.5"],
-  ["数字文字列 (\"10\")", 'startNumber: "10"'],
-  ["空文字列 (\"\")", 'startNumber: ""'],
-  ["文字列 (\"abc\")", 'startNumber: "abc"'],
-  ["真偽値 (true)", "startNumber: true"],
-  ["真偽値 (false)", "startNumber: false"],
-  ["配列 ([1])", "startNumber: [1]"],
-  ["オブジェクト ({})", "startNumber: {}"],
-  ["NaN (.nan)", "startNumber: .nan"],
-  ["Infinity (.inf)", "startNumber: .inf"],
-  ["安全な整数範囲外 (MAX_SAFE_INTEGER + 1)", "startNumber: 9007199254740992"],
-];
-
-for (const [label, line] of invalidYamlCases) {
-  test(`sidepanel: 不正な startNumber (${label}) はエラーで中断する`, () => {
-    const { sidepanel } = createSidepanelEnv(jsyaml);
-    assertThrows(
-      () => sidepanel.parseAndValidateYaml(`${line}\nrules:\n  - selector: "a"\n`),
-      "'startNumber' は 0 以上の整数で指定してください。",
-      `不正値 (${label}) はエラーを投げるべき`
-    );
-  });
-}
-
-test("sidepanel: numberingMode 未指定時はデフォルト値 'global' を返す", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('rules:\n  - selector: "a"\n');
-  assertEqual(result.numberingMode, "global", "numberingMode は 'global' であるべき");
-  assertEqual(sidepanel.DEFAULT_NUMBERING_MODE, "global", "DEFAULT_NUMBERING_MODE が公開されるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
-
-test("sidepanel: numberingMode が null（値なし）のときはデフォルト値 'global' を返す", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('numberingMode:\nrules:\n  - selector: "a"\n');
-  assertEqual(result.numberingMode, "global", "numberingMode: null は 'global' になるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
-
-test("sidepanel: numberingMode: 'global' を許容する", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('numberingMode: "global"\nrules:\n  - selector: "a"\n');
-  assertEqual(result.numberingMode, "global", "numberingMode は 'global' であるべき");
-});
-
-test("sidepanel: numberingMode: 'perRule' を許容する", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('numberingMode: "perRule"\nrules:\n  - selector: "a"\n');
-  assertEqual(result.numberingMode, "perRule", "numberingMode は 'perRule' であるべき");
-});
-
-const invalidNumberingModeYamlCases = [
-  ["空文字列 (\"\")", 'numberingMode: ""'],
-  ["大文字違い (\"Global\")", 'numberingMode: "Global"'],
-  ["小文字違い (\"perrule\")", 'numberingMode: "perrule"'],
-  ["ハイフン区切り (\"per-rule\")", 'numberingMode: "per-rule"'],
-  ["前後空白あり (\" perRule \")", 'numberingMode: " perRule "'],
-  ["未知の文字列 (\"rule\")", 'numberingMode: "rule"'],
-  ["数値 (1)", "numberingMode: 1"],
-  ["真偽値 (true)", "numberingMode: true"],
-  ["真偽値 (false)", "numberingMode: false"],
-  ["配列 ([\"global\"])", 'numberingMode: ["global"]'],
-  ["オブジェクト ({})", "numberingMode: {}"],
-];
-
-for (const [label, line] of invalidNumberingModeYamlCases) {
-  test(`sidepanel: 不正な numberingMode (${label}) はエラーで中断する`, () => {
-    const { sidepanel } = createSidepanelEnv(jsyaml);
-    assertThrows(
-      () => sidepanel.parseAndValidateYaml(`${line}\nrules:\n  - selector: "a"\n`),
-      '\'numberingMode\' は "global" または "perRule" で指定してください。',
-      `不正値 (${label}) はエラーを投げるべき`
-    );
-  });
-}
-
-test("sidepanel: prefix / suffix 未指定時および null 時は空文字 '' を返す", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  assertEqual(sidepanel.DEFAULT_PREFIX, "", "DEFAULT_PREFIX が公開されるべき");
-  assertEqual(sidepanel.DEFAULT_SUFFIX, "", "DEFAULT_SUFFIX が公開されるべき");
-
-  const result = sidepanel.parseAndValidateYaml(
-    [
-      "rules:",
-      '  - selector: "a"',
-      '  - selector: "button"',
-      "    prefix:",
-      "    suffix:",
-    ].join("\n")
-  );
-  assertEqual(result.rules[0].prefix, "", "未指定の prefix は '' であるべき");
-  assertEqual(result.rules[0].suffix, "", "未指定の suffix は '' であるべき");
-  assertEqual(result.rules[1].prefix, "", "null の prefix は '' であるべき");
-  assertEqual(result.rules[1].suffix, "", "null の suffix は '' であるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
-
-test("sidepanel: prefix / suffix の文字列は前後空白・日本語・記号を含めそのまま保持される", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml(
-    [
-      "rules:",
-      '  - selector: "a"',
-      '    prefix: " L- "',
-      '    suffix: " 件"',
-      '  - selector: "button"',
-      '    prefix: ""',
-      '    suffix: "#"',
-    ].join("\n")
-  );
-  assertEqual(result.rules[0].prefix, " L- ", "prefix の前後空白が保持されるべき");
-  assertEqual(result.rules[0].suffix, " 件", "suffix の前後空白と日本語が保持されるべき");
-  assertEqual(result.rules[1].prefix, "", "空文字 prefix が保持されるべき");
-  assertEqual(result.rules[1].suffix, "#", "記号 suffix が保持されるべき");
-});
-
-const invalidPrefixSuffixCases = [
-  ["数値 (123)", "123"],
-  ["真偽値 (true)", "true"],
-  ["真偽値 (false)", "false"],
-  ["配列 ([\"a\"])", '["a"]'],
-  ["オブジェクト ({})", "{}"],
-];
-
-for (const field of ["prefix", "suffix"]) {
-  for (const [label, yamlValue] of invalidPrefixSuffixCases) {
-    test(`sidepanel: 不正な ${field} (${label}) はルール番号付きエラーで中断する`, () => {
-      const { sidepanel } = createSidepanelEnv(jsyaml);
-      const yamlText = [
-        "rules:",
-        '  - selector: "a"',
-        '  - selector: "button"',
-        `    ${field}: ${yamlValue}`,
-      ].join("\n");
-      assertThrows(
-        () => sidepanel.parseAndValidateYaml(yamlText),
-        `ルール #2: '${field}' は文字列で指定してください。`,
-        `不正な ${field} (${label}) はエラーを投げるべき`
-      );
-    });
-  }
-}
-
-test("sidepanel: rounded 未指定時はデフォルト値 false を返す", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('rules:\n  - selector: "a"\n');
-  assertEqual(result.rounded, false, "rounded は false であるべき");
-  assertEqual(sidepanel.DEFAULT_ROUNDED, false, "DEFAULT_ROUNDED が公開されるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
-
-test("sidepanel: rounded が null（値なし）のときはデフォルト値 false を返す", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('rounded:\nrules:\n  - selector: "a"\n');
-  assertEqual(result.rounded, false, "rounded: null は false になるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
-
-test("sidepanel: rounded: true を許容する", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('rounded: true\nrules:\n  - selector: "a"\n');
-  assertEqual(result.rounded, true, "rounded は true であるべき");
-});
-
-test("sidepanel: rounded: false を許容する", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml('rounded: false\nrules:\n  - selector: "a"\n');
-  assertEqual(result.rounded, false, "rounded は false であるべき");
-});
-
-const invalidRoundedYamlCases = [
-  ["文字列 (\"true\")", 'rounded: "true"'],
-  ["文字列 (\"false\")", 'rounded: "false"'],
-  ["空文字列 (\"\")", 'rounded: ""'],
-  ["文字列 (yes)", "rounded: yes"],
-  ["文字列 (no)", "rounded: no"],
-  ["数値 (1)", "rounded: 1"],
-  ["数値 (0)", "rounded: 0"],
-  ["配列 ([true])", "rounded: [true]"],
-  ["オブジェクト ({})", "rounded: {}"],
-];
-
-for (const [label, line] of invalidRoundedYamlCases) {
-  test(`sidepanel: 不正な rounded (${label}) はエラーで中断する`, () => {
-    const { sidepanel } = createSidepanelEnv(jsyaml);
-    assertThrows(
-      () => sidepanel.parseAndValidateYaml(`${line}\nrules:\n  - selector: "a"\n`),
-      "'rounded' は真偽値（true または false）で指定してください。",
-      `不正値 (${label}) はエラーを投げるべき`
-    );
-  });
-}
-
-test("sidepanel: text 未指定・null・空文字 '' はいずれも null に正規化される", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  assertEqual(sidepanel.DEFAULT_TEXT, null, "DEFAULT_TEXT は null が公開されるべき");
-
-  const result = sidepanel.parseAndValidateYaml(
-    [
-      "rules:",
-      '  - selector: "a"',
-      '  - selector: "button"',
-      "    text:",
-      '  - selector: "input"',
-      '    text: ""',
-    ].join("\n")
-  );
-  assertEqual(result.rules[0].text, null, "未指定の text は null であるべき");
-  assertEqual(result.rules[1].text, null, "null の text は null であるべき");
-  assertEqual(result.rules[2].text, null, "空文字の text は null であるべき");
-  assertEqual(result.warnings.length, 0, "警告は 0 件であるべき");
-});
-
-test("sidepanel: text の 1 文字以上の文字列は前後空白・空白のみ・日本語・記号を含めそのまま保持される", () => {
-  const { sidepanel } = createSidepanelEnv(jsyaml);
-  const result = sidepanel.parseAndValidateYaml(
-    [
-      "rules:",
-      '  - selector: "a"',
-      '    text: " NOTE "',
-      '  - selector: "button"',
-      '    text: "重要!"',
-      '  - selector: "input"',
-      '    text: " "',
-    ].join("\n")
-  );
-  assertEqual(result.rules[0].text, " NOTE ", "text の前後空白が保持されるべき");
-  assertEqual(result.rules[1].text, "重要!", "日本語と記号の text が保持されるべき");
-  assertEqual(result.rules[2].text, " ", "空白のみの text もトリムされず保持されるべき");
-});
-
-const invalidTextCases = [
-  ["数値 (123)", "123"],
-  ["真偽値 (true)", "true"],
-  ["真偽値 (false)", "false"],
-  ["配列 ([\"a\"])", '["a"]'],
-  ["オブジェクト ({})", "{}"],
-];
-
-for (const [label, yamlValue] of invalidTextCases) {
-  test(`sidepanel: 不正な text (${label}) はルール番号付きエラーで中断する`, () => {
-    const { sidepanel } = createSidepanelEnv(jsyaml);
-    const yamlText = [
-      "rules:",
-      '  - selector: "a"',
-      '  - selector: "button"',
-      `    text: ${yamlValue}`,
-    ].join("\n");
-    assertThrows(
-      () => sidepanel.parseAndValidateYaml(yamlText),
-      "ルール #2: 'text' は文字列で指定してください。",
-      `不正な text (${label}) はエラーを投げるべき`
-    );
-  });
-}
-
-// --- sidepanel.js: URL別のYAML保存・復元 ---
-
-test("sidepanel: 開いたときアクティブタブのURL（クエリ・ハッシュ除く）に対応するYAMLを復元する", () => {
-  const perUrlYaml = 'rules:\n  - selector: "h1"\n';
-  const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabUrl: "https://example.com/page?q=1#section",
+test("sidepanel: 未保存起動時は DEFAULT_YAML を表示し旧 yamlConfig キーを無視する", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "https://example.com/page",
     storageData: {
-      "yamlConfig:https://example.com/page": perUrlYaml,
       yamlConfig: 'rules:\n  - selector: "legacy"\n',
+      "yamlConfig:https://example.com/page": 'rules:\n  - selector: "legacy-url"\n',
     },
   });
   flushMicrotasks();
+
   assertEqual(
     env.elements["yaml-input"].value,
-    perUrlYaml,
-    "URL別のYAMLが復元されるべき"
+    env.config.DEFAULT_YAML,
+    "旧キーを無視して新形式 DEFAULT_YAML を初期表示するべき"
   );
-});
-
-test("sidepanel: タブ切替で切替先URLのYAMLを復元する", () => {
-  const aYaml = 'rules:\n  - selector: "h1"\n';
-  const bYaml = 'rules:\n  - selector: "p"\n';
-  const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabUrl: "https://example.com/a",
-    storageData: {
-      "yamlConfig:https://example.com/a": aYaml,
-      "yamlConfig:https://example.com/b": bYaml,
-    },
-  });
-  flushMicrotasks();
-  assertEqual(env.elements["yaml-input"].value, aYaml, "切替前URLのYAMLが復元されるべき");
-
-  env.setTabUrl("https://example.com/b");
-  env.tabEvents.onActivated.fire({ tabId: 101, windowId: 1 });
-  flushMicrotasks();
-  assertEqual(env.elements["yaml-input"].value, bYaml, "切替先URLのYAMLが復元されるべき");
-});
-
-test("sidepanel: ハッシュのみのURL変更では表示中のYAMLを読み直さない", () => {
-  const aYaml = 'rules:\n  - selector: "h1"\n';
-  const changedYaml = 'rules:\n  - selector: "p"\n';
-  const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabUrl: "https://example.com/a",
-    storageData: { "yamlConfig:https://example.com/a": aYaml },
-  });
-  flushMicrotasks();
-
-  env.storageData["yamlConfig:https://example.com/a"] = changedYaml;
-  env.setTabUrl("https://example.com/a#section");
-  env.tabEvents.onUpdated.fire(101, { url: "https://example.com/a#section" }, {});
-  flushMicrotasks();
   assertEqual(
-    env.elements["yaml-input"].value,
-    aYaml,
-    "保存キーが同じなら読み直さないべき"
+    env.elements["current-page-name"].textContent,
+    "サンプルページ",
+    "DEFAULT_YAML のページ名が表示されるべき"
   );
-});
-
-test("sidepanel: タブ切替時に切替前のタブの保留中入力を保存する", () => {
-  const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabUrl: "https://example.com/a",
-  });
-  flushMicrotasks();
-
-  const typed = 'rules:\n  - selector: "h1"\n';
-  env.elements["yaml-input"].value = typed;
-  env.elements["yaml-input"].dispatchEvent("input");
-  assertEqual(env.storageSets.length, 0, "200ms 経過までは保存されないべき");
-
-  env.setTabUrl("https://example.com/b");
-  env.tabEvents.onActivated.fire({ tabId: 101, windowId: 1 });
-  flushMicrotasks();
+  assertEqual(
+    env.elements["current-ruleset-name"].textContent,
+    "画面構成説明",
+    "先頭ルールセット名が表示されるべき"
+  );
+  assertEqual(env.elements["ruleset-select"].disabled, false, "ドロップダウンは有効であるべき");
   assertDeepEqual(
-    env.storageSets,
-    [{ "yamlConfig:https://example.com/a": typed }],
-    "切替前のタブのキーへ保留分が保存されるべき"
+    env.elements["ruleset-select"].options.map((o) => o.value),
+    ["画面構成説明", "操作手順説明"],
+    "ドロップダウンに全ルールセットが並ぶべき"
   );
+  assertEqual(sentMessages.length, 0, "起動時は自動描画しないべき");
 });
 
-test("sidepanel: 遅れて完了した復元が新しいURLの表示を上書きしない", () => {
-  const aYaml = 'rules:\n  - selector: "h1"\n';
-  const bYaml = 'rules:\n  - selector: "p"\n';
-  let releaseB = () => {};
-  let gateB = false;
-  const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabUrl: "https://example.com/a",
+test("sidepanel: 起動時に単一YAMLとURL別直前選択ルールセット（ハッシュ除外キー）を復元する", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "http://localhost/area?tab=1#section",
     storageData: {
-      "yamlConfig:https://example.com/a": aYaml,
-      "yamlConfig:https://example.com/b": bYaml,
+      annotationsYaml: MULTI_PAGE_YAML,
+      selectedRulesets: {
+        "http://localhost/area?tab=1": "操作手順説明",
+      },
     },
-    storageGetGate: async (keys) => {
-      if (gateB && keys[0] === "yamlConfig:https://example.com/b") {
+  });
+  flushMicrotasks();
+
+  assertEqual(env.elements["yaml-input"].value, MULTI_PAGE_YAML, "単一YAMLが復元されるべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "area定義一覧ページ",
+    "一致ページ名が表示されるべき"
+  );
+  assertEqual(
+    env.elements["current-ruleset-name"].textContent,
+    "操作手順説明",
+    "直前に選択したルールセットが復元されるべき"
+  );
+  assertEqual(
+    env.elements["ruleset-select"].value,
+    "操作手順説明",
+    "ドロップダウンの選択値も復元されるべき"
+  );
+  assertEqual(sentMessages.length, 0, "起動時は自動描画しないべき");
+});
+
+test("sidepanel: 記録済みルールセットが削除されていた場合は先頭ルールセットへフォールバックしストレージを上書きしない", () => {
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      selectedRulesets: {
+        "http://localhost/area": "削除済みルールセット",
+      },
+    },
+  });
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["current-ruleset-name"].textContent,
+    "画面構成説明",
+    "削除時は先頭ルールセットへフォールバックするべき"
+  );
+  assertEqual(
+    env.elements["ruleset-select"].value,
+    "画面構成説明",
+    "ドロップダウンも先頭ルールセットを選択するべき"
+  );
+  assertEqual(env.storageSets.length, 0, "フォールバックだけではストレージを上書きしないべき");
+});
+
+test("sidepanel: タブ切替・URL更新でページ名・選択ルールセット・未一致状態がUIへ同期される", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      selectedRulesets: {
+        "http://localhost/area": "操作手順説明",
+      },
+    },
+  });
+  flushMicrotasks();
+
+  assertEqual(env.elements["current-page-name"].textContent, "area定義一覧ページ", "初期ページ名");
+  assertEqual(env.elements["current-ruleset-name"].textContent, "操作手順説明", "初期ルールセット名");
+
+  // 別ページへ切替
+  env.setTabUrl("http://localhost/settings", 102);
+  env.tabEvents.onActivated.fire({ tabId: 102, windowId: 1 });
+  flushMicrotasks();
+
+  assertEqual(env.elements["current-page-name"].textContent, "設定ページ", "切替先ページ名が表示されるべき");
+  assertEqual(env.elements["current-ruleset-name"].textContent, "設定項目", "未記録URLは先頭ルールセット");
+  assertEqual(env.elements["ruleset-select"].disabled, false, "一致時はドロップダウン有効");
+
+  // 一致しないURLへ遷移
+  env.setTabUrl("https://unmatched.example.com/other", 102);
+  env.tabEvents.onUpdated.fire(102, { url: "https://unmatched.example.com/other" }, {});
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "一致するページなし",
+    "未一致時は未一致表示になるべき"
+  );
+  assertEqual(env.elements["current-ruleset-name"].textContent, "—", "未一致時はルール名 '—'");
+  assertEqual(env.elements["ruleset-select"].disabled, true, "未一致時はドロップダウン無効化");
+  assertEqual(sentMessages.length, 0, "タブ切替・遷移では自動描画しないべき");
+});
+
+test("sidepanel: 遅れて完了したタブ取得結果が最新のタブ表示を上書きしない", () => {
+  let releaseSlowQuery = () => {};
+  let blockNextQuery = false;
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    tabQueryGate: async () => {
+      if (blockNextQuery) {
+        blockNextQuery = false;
         await new Promise((resolve) => {
-          releaseB = resolve;
+          releaseSlowQuery = resolve;
         });
       }
     },
   });
   flushMicrotasks();
-  assertEqual(env.elements["yaml-input"].value, aYaml, "初期表示はAのYAMLであるべき");
+  assertEqual(env.elements["current-page-name"].textContent, "area定義一覧ページ", "初期表示");
 
-  // B の復元を保留したまま A に戻る
-  gateB = true;
-  env.setTabUrl("https://example.com/b");
-  env.tabEvents.onActivated.fire({ tabId: 101, windowId: 1 });
-  flushMicrotasks();
-  env.setTabUrl("https://example.com/a");
-  env.tabEvents.onActivated.fire({ tabId: 101, windowId: 1 });
+  // 設定ページへのクエリを遅延させ、その間に未一致URLへ切替
+  blockNextQuery = true;
+  env.setTabUrl("http://localhost/settings", 102);
+  env.tabEvents.onActivated.fire({ tabId: 102, windowId: 1 });
   flushMicrotasks();
 
-  releaseB();
+  env.setTabUrl("https://other.example.com/none", 103);
+  env.tabEvents.onActivated.fire({ tabId: 103, windowId: 1 });
+  flushMicrotasks();
+
+  assertEqual(env.elements["current-page-name"].textContent, "一致するページなし", "最新タブ表示");
+
+  releaseSlowQuery();
   flushMicrotasks();
   assertEqual(
-    env.elements["yaml-input"].value,
-    aYaml,
-    "遅れて完了したBの復元で表示を上書きしないべき"
+    env.elements["current-page-name"].textContent,
+    "一致するページなし",
+    "遅れたタブ取得結果が最新表示を上書きしないべき"
+  );
+});
+
+test("sidepanel: YAML編集は200msデバウンスで単一キーへ保存されUI候補更新とエラー回復を行う", () => {
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  // 構文エラーを入力
+  env.elements["yaml-input"].value = "version: 2.0\npages: []";
+  env.elements["yaml-input"].dispatchEvent("input");
+  assertEqual(env.storageSets.length, 0, "200ms経過前は保存しないべき");
+
+  env.runTimers();
+  flushMicrotasks();
+
+  assertDeepEqual(
+    env.storageSets,
+    [{ annotationsYaml: "version: 2.0\npages: []" }],
+    "単一キー annotationsYaml へ保存されるべき"
+  );
+  assertEqual(env.elements["current-page-name"].textContent, "YAMLエラー", "エラー時のページ表示");
+  assertEqual(env.elements["current-ruleset-name"].textContent, "—", "エラー時のルール表示");
+  assertEqual(env.elements["ruleset-select"].disabled, true, "エラー時はドロップダウン無効化");
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    true,
+    "YAMLエラーが表示されるべき"
   );
 
-  const typed = 'rules:\n  - selector: "h1"\n';
-  env.elements["yaml-input"].value = typed;
+  // 有効なYAMLへ修正（新ルールセット追加）
+  const updatedYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "更新後area"',
+    '    url_pattern: "http://.*/area"',
+    "    rulesets:",
+    '      - name: "結果説明"',
+    "        rules:",
+    '          - selector: "p"',
+  ].join("\n");
+  env.elements["yaml-input"].value = updatedYaml;
   env.elements["yaml-input"].dispatchEvent("input");
   env.runTimers();
   flushMicrotasks();
-  assertDeepEqual(
-    env.storageSets,
-    [{ "yamlConfig:https://example.com/a": typed }],
-    "現在のURL（A）のキーに保存されるべき"
+
+  assertEqual(env.elements["current-page-name"].textContent, "更新後area", "正常化後にページ名更新");
+  assertEqual(env.elements["current-ruleset-name"].textContent, "結果説明", "正常化後にルール名更新");
+  assertEqual(env.elements["ruleset-select"].disabled, false, "正常化後にドロップダウン有効化");
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    false,
+    "正常化後にYAMLエラー表示がクリアされるべき"
+  );
+});
+
+test("sidepanel: ドロップダウン変更で選択保存と即座の描画適用を行い対象ルールセットの警告のみ表示する", () => {
+  const sentMessages = [];
+  const yamlWithWarnings = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "area一覧"',
+    '    url_pattern: "http://.*/area"',
+    "    rulesets:",
+    '      - name: "警告ありセット"',
+    "        rules:",
+    '          - selector: "[invalid"',
+    '          - selector: "a"',
+    '      - name: "クリーンセット"',
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const env = createSidepanelEnv(jsyaml, sentMessages, { ok: true, count: 1, warnings: [] }, {
+    tabId: 55,
+    tabUrl: "http://localhost/area#top",
+    storageData: { annotationsYaml: yamlWithWarnings },
+  });
+  flushMicrotasks();
+
+  // クリーンセットへ切り替え
+  env.elements["ruleset-select"].value = "クリーンセット";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "切替で即座に描画送信されるべき");
+  assertEqual(sentMessages[0].tabId, 55, "アクティブタブへ送信されるべき");
+  assertEqual(sentMessages[0].message.rules[0].selector, "button", "選択ルールセットのルールが送信されるべき");
+  assertEqual(
+    env.storageData.selectedRulesets["http://localhost/area"],
+    "クリーンセット",
+    "ハッシュ除外URLキーで直前選択が保存されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    false,
+    "別ルールセットの警告は表示されないべき"
+  );
+
+  // 警告ありセットへ切り替え
+  env.elements["ruleset-select"].value = "警告ありセット";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 2, "再切替で描画送信されるべき");
+  assertEqual(
+    env.elements["error-message"].className.includes("warning"),
+    true,
+    "選択したルールセット固有の警告が表示されるべき"
   );
 });
 
 test("sidepanel: 保存に失敗したらエラーメッセージを表示する", () => {
   const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabUrl: "https://example.com/a",
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
     storageSetError: "QUOTA_BYTES quota exceeded",
   });
   flushMicrotasks();
 
-  env.elements["yaml-input"].value = 'rules:\n  - selector: "h1"\n';
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
   env.elements["yaml-input"].dispatchEvent("input");
   env.runTimers();
   flushMicrotasks();
 
   const errorBox = env.elements["error-message"];
-  assertEqual(
-    errorBox.className.includes("visible"),
-    true,
-    "保存失敗時はエラーメッセージが表示されるべき"
-  );
+  assertEqual(errorBox.className.includes("visible"), true, "保存失敗時はエラーメッセージが表示されるべき");
   assertEqual(
     errorBox.textContent.includes("保存できませんでした"),
     true,
@@ -1254,74 +1167,22 @@ test("sidepanel: 保存に失敗したらエラーメッセージを表示する
   );
 });
 
-test("sidepanel: 入力したYAMLはURLごとのキーに保存され、URL別設定が無いときのみ旧グローバル設定を復元する", () => {
-  const legacyYaml = 'rules:\n  - selector: "legacy"\n';
-  const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabUrl: "https://example.com/other",
-    storageData: { yamlConfig: legacyYaml },
-  });
-  flushMicrotasks();
-  assertEqual(
-    env.elements["yaml-input"].value,
-    legacyYaml,
-    "URL別設定が無い場合は旧グローバル設定が復元されるべき"
-  );
-
-  const typed = 'rules:\n  - selector: "p"\n';
-  env.elements["yaml-input"].value = typed;
-  env.elements["yaml-input"].dispatchEvent("input");
-  env.runTimers();
-  flushMicrotasks();
-
-  assertDeepEqual(
-    env.storageSets,
-    [{ "yamlConfig:https://example.com/other": typed }],
-    "URLごとのキーに保存されるべき"
-  );
-});
-
-test("sidepanel: タブ切替で保留中入力を保存完了してから元URLの設定を復元する", () => {
-  const oldYaml = 'rules:\n  - selector: "old"\n';
-  const bYaml = 'rules:\n  - selector: "b"\n';
-  const typed = 'rules:\n  - selector: "new"\n';
-  let releaseSave = () => {};
-  let shouldBlock = false;
-  const env = createSidepanelEnv(jsyaml, [], undefined, {
-    tabId: 1,
-    tabUrl: "https://example.com/a",
-    storageData: {
-      "yamlConfig:https://example.com/a": oldYaml,
-      "yamlConfig:https://example.com/b": bYaml,
-    },
-    storageSetGate: async () => {
-      if (shouldBlock) {
-        await new Promise((resolve) => {
-          releaseSave = resolve;
-        });
-        shouldBlock = false;
-      }
-    },
+test("sidepanel: 一致するページがないURLで描画適用を押すとエラーを表示し送信しない", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "https://unmatched.example.com/nope",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
   });
   flushMicrotasks();
 
-  env.elements["yaml-input"].value = typed;
-  env.elements["yaml-input"].dispatchEvent("input");
-  shouldBlock = true;
-  env.setTabUrl("https://example.com/b", 2);
-  env.tabEvents.onActivated.fire({ tabId: 2, windowId: 1 });
-  flushMicrotasks();
-  env.setTabUrl("https://example.com/a", 1);
-  env.tabEvents.onActivated.fire({ tabId: 1, windowId: 1 });
+  env.elements["apply-btn"].dispatchEvent("click");
   flushMicrotasks();
 
-  releaseSave();
-  flushMicrotasks();
-  flushMicrotasks();
-
+  assertEqual(sentMessages.length, 0, "未一致時は描画メッセージを送信しないべき");
   assertEqual(
-    env.elements["yaml-input"].value,
-    typed,
-    "保存完了後に元URLへ戻った場合は最新の入力を復元するべき"
+    env.elements["error-message"].textContent,
+    "現在のURLに一致するページ定義がありません。",
+    "未一致エラーメッセージが表示されるべき"
   );
 });
 
@@ -1331,7 +1192,8 @@ test("sidepanel: 適用中にタブを切り替えても操作開始時のタブ
   const sentMessages = [];
   const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
     tabId: 1,
-    tabUrl: "https://example.com/a",
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
     storageSetGate: async () => {
       if (shouldBlock) {
         await new Promise((resolve) => {
@@ -1343,12 +1205,11 @@ test("sidepanel: 適用中にタブを切り替えても操作開始時のタブ
   });
   flushMicrotasks();
 
-  env.elements["yaml-input"].value = 'rules:\n  - selector: ".from-a"\n';
   shouldBlock = true;
   env.elements["apply-btn"].dispatchEvent("click");
   flushMicrotasks();
 
-  env.setTabUrl("https://example.com/b", 2);
+  env.setTabUrl("http://localhost/settings", 2);
   env.tabEvents.onActivated.fire({ tabId: 2, windowId: 1 });
   flushMicrotasks();
   releaseSave();
@@ -1359,8 +1220,8 @@ test("sidepanel: 適用中にタブを切り替えても操作開始時のタブ
   assertEqual(sentMessages[0].tabId, 1, "適用開始時のタブIDへ送信されるべき");
   assertEqual(
     sentMessages[0].message.rules[0].selector,
-    ".from-a",
-    "適用開始時のYAMLが送信されるべき"
+    "a",
+    "適用開始時のURLに一致するルールセットが送信されるべき"
   );
 });
 
@@ -1368,22 +1229,44 @@ test("sidepanel: タブ取得に失敗しても不正なYAMLはYAML検証エラ�
   const sentMessages = [];
   const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
     tabId: 1,
-    tabUrl: "https://example.com/a",
+    tabUrl: "http://localhost/area",
     tabQueryError: "tab query failed",
   });
   flushMicrotasks();
 
-  env.elements["yaml-input"].value = "not-rules: true";
+  env.elements["yaml-input"].value = 'version: "1.0"\nnot-pages: true';
   env.elements["apply-btn"].dispatchEvent("click");
   flushMicrotasks();
   flushMicrotasks();
 
   assertEqual(
     env.elements["error-message"].textContent,
-    "'rules' は配列で指定してください。",
+    "'pages' は配列で指定してください。",
     "YAML検証エラーを優先して表示するべき"
   );
   assertEqual(sentMessages.length, 0, "描画メッセージは送信されないべき");
+});
+
+test("sidepanel: クリアボタン押下で CLEAR_ANNOTATIONS を送信する", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, { ok: true }, {
+    tabId: 77,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  env.elements["clear-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "クリアメッセージが1回送信されるべき");
+  assertEqual(sentMessages[0].tabId, 77, "アクティブタブへ送信されるべき");
+  assertEqual(sentMessages[0].message.type, "CLEAR_ANNOTATIONS", "CLEAR_ANNOTATIONS が送信されるべき");
+  assertEqual(
+    env.elements["status-message"].textContent,
+    "オーバーレイをクリアしました。",
+    "クリア完了メッセージが表示されるべき"
+  );
 });
 
 // --- content.js: applyAnnotations ---
@@ -2240,139 +2123,7 @@ for (const [label, invalidValue] of [
 
 // --- 結合テスト: sidepanel.js -> content.js ---
 
-test("integration: sidepanel の描画適用から content の onMessage 経由で startNumber が反映される", () => {
-  const elements = [
-    new MockElement("a", { id: "a1", selectors: ["a"] }),
-    new MockElement("a", { id: "a2", selectors: ["a"] }),
-  ];
-  const contentEnv = createContentEnv(elements);
-  const sentMessages = [];
-  const sidepanelEnv = createSidepanelEnv(jsyaml, sentMessages, (_tabId, message) =>
-    contentEnv.dispatchMessage(message)
-  );
-
-  sidepanelEnv.elements["yaml-input"].value = [
-    "startNumber: 5",
-    "rules:",
-    '  - selector: "a"',
-    '    color: "#FF3B30"',
-  ].join("\n");
-
-  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
-  flushMicrotasks();
-
-  assertEqual(sentMessages.length, 1, "メッセージが1回送信されるべき");
-  assertEqual(sentMessages[0].message.type, "APPLY_ANNOTATIONS", "APPLY_ANNOTATIONS が送信されるべき");
-  assertEqual(sentMessages[0].message.startNumber, 5, "startNumber: 5 が送信されるべき");
-
-  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
-  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
-  assertDeepEqual(
-    badges.map((b) => b.textContent),
-    ["5", "6"],
-    "content.js で 5, 6 が描画されるべき"
-  );
-  assertEqual(
-    sidepanelEnv.elements["status-message"].textContent,
-    "2 件の要素にオーバーレイを描画しました。",
-    "ステータスメッセージが正しく表示されるべき"
-  );
-});
-
-test("integration: sidepanel の描画適用から content の onMessage 経由で numberingMode: 'perRule' が反映される", () => {
-  const elements = [
-    new MockElement("a", { id: "a1", selectors: ["a"] }),
-    new MockElement("a", { id: "a2", selectors: ["a"] }),
-    new MockElement("button", { id: "b1", selectors: ["button"] }),
-  ];
-  const contentEnv = createContentEnv(elements);
-  const sentMessages = [];
-  const sidepanelEnv = createSidepanelEnv(jsyaml, sentMessages, (_tabId, message) =>
-    contentEnv.dispatchMessage(message)
-  );
-
-  sidepanelEnv.elements["yaml-input"].value = [
-    "startNumber: 5",
-    'numberingMode: "perRule"',
-    "rules:",
-    '  - selector: "a"',
-    '    color: "#FF3B30"',
-    '  - selector: "button"',
-    '    color: "#007AFF"',
-  ].join("\n");
-
-  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
-  flushMicrotasks();
-
-  assertEqual(sentMessages.length, 1, "メッセージが1回送信されるべき");
-  assertEqual(sentMessages[0].message.type, "APPLY_ANNOTATIONS", "APPLY_ANNOTATIONS が送信されるべき");
-  assertEqual(sentMessages[0].message.startNumber, 5, "startNumber: 5 が送信されるべき");
-  assertEqual(sentMessages[0].message.numberingMode, "perRule", "numberingMode: 'perRule' が送信されるべき");
-
-  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
-  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
-  assertDeepEqual(
-    badges.map((b) => b.textContent),
-    ["5", "6", "5"],
-    "content.js でルールごとに 5, 6 / 5 が描画されるべき"
-  );
-  assertEqual(
-    sidepanelEnv.elements["status-message"].textContent,
-    "3 件の要素にオーバーレイを描画しました。",
-    "ステータスメッセージが合計件数 3 で表示されるべき"
-  );
-});
-
-test("integration: sidepanel からルール別の prefix / suffix が content に反映される", () => {
-  const elements = [
-    new MockElement("a", { id: "a1", selectors: ["a"] }),
-    new MockElement("a", { id: "a2", selectors: ["a"] }),
-    new MockElement("button", { id: "b1", selectors: ["button"] }),
-  ];
-  const contentEnv = createContentEnv(elements);
-  const sentMessages = [];
-  const sidepanelEnv = createSidepanelEnv(jsyaml, sentMessages, (_tabId, message) =>
-    contentEnv.dispatchMessage(message)
-  );
-
-  sidepanelEnv.elements["yaml-input"].value = [
-    "startNumber: 1",
-    'numberingMode: "perRule"',
-    "rules:",
-    '  - selector: "a"',
-    '    color: "#FF3B30"',
-    '    prefix: "L-"',
-    '  - selector: "button"',
-    '    color: "#007AFF"',
-    '    prefix: "BTN "',
-    '    suffix: "件"',
-  ].join("\n");
-
-  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
-  flushMicrotasks();
-
-  assertEqual(sentMessages.length, 1, "メッセージが1回送信されるべき");
-  assertEqual(sentMessages[0].message.rules[0].prefix, "L-", "ルール1の prefix が送信されるべき");
-  assertEqual(sentMessages[0].message.rules[0].suffix, "", "ルール1の suffix は '' が送信されるべき");
-  assertEqual(sentMessages[0].message.rules[1].prefix, "BTN ", "ルール2の prefix が送信されるべき");
-  assertEqual(sentMessages[0].message.rules[1].suffix, "件", "ルール2の suffix が送信されるべき");
-
-  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
-  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
-  const boxes = container.querySelectorAllByAttr("data-webpage-annotator-box");
-  assertDeepEqual(
-    badges.map((b) => b.textContent),
-    ["L-1", "L-2", "BTN 1件"],
-    "content.js でルール別の接頭辞・接尾辞付きラベルが描画されるべき"
-  );
-  assertDeepEqual(
-    boxes.map((b) => b.getAttribute("data-webpage-annotator-box")),
-    ["L-1", "L-2", "BTN 1件"],
-    "box 属性もルール別のラベルと一致するべき"
-  );
-});
-
-test("integration: sidepanel の描画適用から content の onMessage 経由で rounded: true が反映される", () => {
+test("integration: 描画適用とドロップダウン切替で既存オーバーレイをクリアして別ルールセットへ切り替える", () => {
   const elements = [
     new MockElement("a", {
       id: "a1",
@@ -2382,39 +2133,131 @@ test("integration: sidepanel の描画適用から content の onMessage 経由�
     new MockElement("a", {
       id: "a2",
       selectors: ["a"],
+      rect: { left: 20, top: 80, width: 100, height: 24 },
+    }),
+    new MockElement("button", {
+      id: "b1",
+      selectors: ["button"],
       rect: { left: 20, top: 5, width: 100, height: 24 },
+    }),
+    new MockElement("input", {
+      id: "i1",
+      selectors: ["input"],
+      rect: { left: 20, top: 120, width: 100, height: 24 },
     }),
   ];
   const contentEnv = createContentEnv(elements);
   const sentMessages = [];
-  const sidepanelEnv = createSidepanelEnv(jsyaml, sentMessages, (_tabId, message) =>
-    contentEnv.dispatchMessage(message)
-  );
-
-  sidepanelEnv.elements["yaml-input"].value = [
-    "rounded: true",
-    "rules:",
-    '  - selector: "a"',
-    '    color: "#FF3B30"',
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "area定義一覧ページ"',
+    '    url_pattern: "http://.*/area"',
+    "    startNumber: 5",
+    '    numberingMode: "perRule"',
+    "    rounded: true",
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    "        rules:",
+    '          - selector: "a"',
+    '            color: "#FF3B30"',
+    "            padding: 2",
+    '            prefix: "L-"',
+    '          - selector: "button"',
+    '            color: "#FF9500"',
+    "            padding: 2",
+    '            text: "重要"',
+    '      - name: "操作手順説明"',
+    "        startNumber: 1",
+    '        numberingMode: "global"',
+    "        rounded: false",
+    "        rules:",
+    '          - selector: "button"',
+    '            color: "#00AA99"',
+    '            prefix: "手順-"',
+    '          - selector: "input"',
+    '            color: "#007AFF"',
+    '            prefix: "手順-"',
   ].join("\n");
 
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => contentEnv.dispatchMessage(message),
+    {
+      tabUrl: "http://localhost:8080/area",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  assertEqual(
+    sidepanelEnv.elements["current-page-name"].textContent,
+    "area定義一覧ページ",
+    "一致したページ名が表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["current-ruleset-name"].textContent,
+    "画面構成説明",
+    "先頭ルールセット名が選択表示されるべき"
+  );
+  assertEqual(sentMessages.length, 0, "起動時は自動描画しないべき");
+
+  // 1) 描画適用ボタンで「画面構成説明」を描画
   sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
   flushMicrotasks();
 
-  assertEqual(sentMessages.length, 1, "メッセージが1回送信されるべき");
-  assertEqual(sentMessages[0].message.type, "APPLY_ANNOTATIONS", "APPLY_ANNOTATIONS が送信されるべき");
-  assertEqual(sentMessages[0].message.rounded, true, "rounded: true が送信されるべき");
+  assertEqual(sentMessages.length, 1, "描画メッセージが1回送信されるべき");
+  assertEqual(sentMessages[0].message.rounded, true, "page の rounded: true が引き継がれるべき");
+  let container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
+  let badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+  let boxes = container.querySelectorAllByAttr("data-webpage-annotator-box");
+  assertDeepEqual(
+    badges.map((b) => b.textContent),
+    ["L-5", "L-6", "重要"],
+    "画面構成説明のラベルが描画されるべき"
+  );
+  assertEqual(boxes[0].style.borderRadius, "0 6px 6px 6px", "page の rounded: true が反映されるべき");
+  assertEqual(
+    sidepanelEnv.elements["status-message"].textContent,
+    "画面構成説明 を適用しました（3 件の要素にオーバーレイを描画）。",
+    "ルールセット名付きのステータスが表示されるべき"
+  );
 
-  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
-  const boxes = container.querySelectorAllByAttr("data-webpage-annotator-box");
-  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
-  assertEqual(boxes[0].style.borderRadius, "0 6px 6px 6px", "外側配置の枠が角丸になるべき");
-  assertEqual(badges[0].style.borderRadius, "3px 3px 0 0", "外側配置のバッジ角丸が維持されるべき");
-  assertEqual(boxes[1].style.borderRadius, "6px", "内側配置の枠が4角丸になるべき");
-  assertEqual(badges[1].style.borderRadius, "4px 0 3px 0", "内側配置のバッジ左上が内径 4px に揃うべき");
+  // 2) ドロップダウンで「操作手順説明」へ切り替え -> 既存クリア＆再描画
+  sidepanelEnv.elements["ruleset-select"].value = "操作手順説明";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 2, "ドロップダウン切替で即座に再描画が送信されるべき");
+  assertEqual(
+    sidepanelEnv.elements["current-ruleset-name"].textContent,
+    "操作手順説明",
+    "選択中ルール名表示が更新されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.storageData.selectedRulesets["http://localhost:8080/area"],
+    "操作手順説明",
+    "URLごとの直前選択ルールセットが保存されるべき"
+  );
+
+  container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
+  badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+  boxes = container.querySelectorAllByAttr("data-webpage-annotator-box");
+  assertDeepEqual(
+    badges.map((b) => b.textContent),
+    ["手順-1", "手順-2"],
+    "既存アノテーションがクリアされ操作手順説明のラベルへ切り替わるべき"
+  );
+  assertEqual(boxes[0].style.borderRadius, "0px", "ruleset の rounded: false 上書きが反映されるべき");
+  assertEqual(
+    sidepanelEnv.elements["status-message"].textContent,
+    "操作手順説明 を適用しました（2 件の要素にオーバーレイを描画）。",
+    "切替後のルールセット名と件数が表示されるべき"
+  );
 });
 
-test("integration: sidepanel からルール別の text 指定が content に反映され採番カウンタを増やさない", () => {
+test("integration: ルール別の text 指定と suffix が page / ruleset 継承経由で content に正しく反映される", () => {
   const elements = [
     new MockElement("a", { id: "a1", selectors: ["a"] }),
     new MockElement("a", { id: "a2", selectors: ["a"] }),
@@ -2424,56 +2267,58 @@ test("integration: sidepanel からルール別の text 指定が content に反
   ];
   const contentEnv = createContentEnv(elements);
   const sentMessages = [];
-  const sidepanelEnv = createSidepanelEnv(jsyaml, sentMessages, (_tabId, message) =>
-    contentEnv.dispatchMessage(message)
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => contentEnv.dispatchMessage(message),
+    { tabUrl: "https://example.com/form" }
   );
+  flushMicrotasks();
 
   sidepanelEnv.elements["yaml-input"].value = [
-    "startNumber: 1",
-    'numberingMode: "global"',
-    "rules:",
-    '  - selector: "a"',
-    '    color: "#FF3B30"',
-    '  - selector: "button"',
-    '    color: "#FF9500"',
-    '    prefix: "IGN-"',
-    '    suffix: "-IGN"',
-    '    text: "重要"',
-    '  - selector: "input"',
-    '    color: "#007AFF"',
-    '    text: ""',
-    '    prefix: "IN-"',
-    '  - selector: "span"',
-    '    color: "#34C759"',
+    'version: "1.0"',
+    "pages:",
+    '  - name: "フォーム"',
+    '    url_pattern: "/form"',
+    "    startNumber: 1",
+    '    numberingMode: "global"',
+    "    rulesets:",
+    '      - name: "構成"',
+    "        rules:",
+    '          - selector: "a"',
+    '            color: "#FF3B30"',
+    '          - selector: "button"',
+    '            color: "#FF9500"',
+    '            prefix: "IGN-"',
+    '            suffix: "-IGN"',
+    '            text: "重要"',
+    '          - selector: "input"',
+    '            color: "#007AFF"',
+    '            text: ""',
+    '            prefix: "IN-"',
+    '            suffix: "件"',
+    '          - selector: "span"',
+    '            color: "#34C759"',
   ].join("\n");
 
   sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
   flushMicrotasks();
 
   assertEqual(sentMessages.length, 1, "メッセージが1回送信されるべき");
-  assertEqual(sentMessages[0].message.rules[0].text, null, "ルール1の text は null が送信されるべき");
-  assertEqual(sentMessages[0].message.rules[1].text, "重要", "ルール2の text は '重要' が送信されるべき");
-  assertEqual(sentMessages[0].message.rules[2].text, null, "ルール3の空文字 text は null が送信されるべき");
-
   const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
   const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
   const boxes = container.querySelectorAllByAttr("data-webpage-annotator-box");
-  const expectedLabels = ["1", "2", "重要", "IN-3", "4"];
+  const expectedLabels = ["1", "2", "重要", "IN-3件", "4"];
 
   assertDeepEqual(
     badges.map((b) => b.textContent),
     expectedLabels,
-    "text ルールは採番せず、後続採番ルールが欠番なく連番になるべき"
+    "text ルールは採番せず後続ルールが欠番なく連番になるべき"
   );
   assertDeepEqual(
     boxes.map((b) => b.getAttribute("data-webpage-annotator-box")),
     expectedLabels,
     "box 属性も期待するラベルと一致するべき"
-  );
-  assertEqual(
-    sidepanelEnv.elements["status-message"].textContent,
-    "5 件の要素にオーバーレイを描画しました。",
-    "ステータスメッセージが総描画件数 5 で表示されるべき"
   );
 });
 

@@ -1,40 +1,47 @@
 "use strict";
 
 (() => {
-  const STORAGE_KEY = "yamlConfig";
-  const storageKeyForUrl = (url) => (url ? `${STORAGE_KEY}:${url.split(/[?#]/)[0]}` : STORAGE_KEY);
-  const DEFAULT_COLOR = "#FF3B30";
-  const DEFAULT_PADDING = 0;
-  const DEFAULT_START_NUMBER = 1;
-  const DEFAULT_PREFIX = "";
-  const DEFAULT_SUFFIX = "";
-  const DEFAULT_TEXT = null;
-  const NUMBERING_MODE_GLOBAL = "global";
-  const NUMBERING_MODE_PER_RULE = "perRule";
-  const DEFAULT_NUMBERING_MODE = NUMBERING_MODE_GLOBAL;
-  const VALID_NUMBERING_MODES = new Set([NUMBERING_MODE_GLOBAL, NUMBERING_MODE_PER_RULE]);
-  const DEFAULT_ROUNDED = false;
-  const DEFAULT_YAML = [
-    "rules:",
-    '  - selector: "a"',
-    '    color: "#FF3B30"',
-    "    padding: 2",
-    "  - selector: \"button, input[type='submit']\"",
-    '    color: "#007AFF"',
-    "    padding: 4",
-  ].join("\n");
+  const YAML_STORAGE_KEY = "annotationsYaml";
+  const SELECTED_RULESETS_STORAGE_KEY = "selectedRulesets";
+  const PLACEHOLDER_UNMATCHED = "一致するページなし";
+  const PLACEHOLDER_YAML_ERROR = "YAMLエラー";
+  const PLACEHOLDER_EMPTY_RULESET = "—";
 
+  const configApi = window.__webpageAnnotatorConfig;
+  if (!configApi) {
+    throw new Error("config.js の読み込みに失敗しました。");
+  }
+
+  const {
+    DEFAULT_YAML,
+    parseAndValidateConfig,
+    normalizeUrlKey,
+    findMatchingPage,
+    resolveSelectedRuleset,
+  } = configApi;
+
+  const currentPageNameEl = document.getElementById("current-page-name");
+  const currentRulesetNameEl = document.getElementById("current-ruleset-name");
+  const rulesetSelect = document.getElementById("ruleset-select");
   const yamlInput = document.getElementById("yaml-input");
   const applyBtn = document.getElementById("apply-btn");
   const clearBtn = document.getElementById("clear-btn");
   const statusBox = document.getElementById("status-message");
   const errorBox = document.getElementById("error-message");
 
+  let currentConfig = null;
+  let currentYamlError = null;
+  let currentTabUrl = null;
+  let currentMatchedPage = null;
+  let currentSelectedRuleset = null;
+  let selectedRulesetsMap = {};
+  let showingYamlParseError = false;
+  let isBusy = false;
+
   let saveTimerId = null;
-  let pendingSave = null;
+  let pendingYamlSave = null;
   let saveChain = Promise.resolve();
-  let currentStorageKey = STORAGE_KEY;
-  let restoreSeq = 0;
+  let syncSeq = 0;
 
   const setBoxMessage = (box, text, type) => {
     if (!text) {
@@ -47,6 +54,7 @@
   };
 
   const clearMessages = () => {
+    showingYamlParseError = false;
     setBoxMessage(statusBox, "", "");
     setBoxMessage(errorBox, "", "");
   };
@@ -63,227 +71,143 @@
     setBoxMessage(errorBox, text, "warning");
   };
 
-  const isValidCssColor = (color) => {
-    if (typeof CSS !== "undefined" && typeof CSS.supports === "function") {
-      return CSS.supports("color", color);
+  const clearSelectOptions = () => {
+    while (rulesetSelect.firstChild) {
+      rulesetSelect.removeChild(rulesetSelect.firstChild);
     }
-    const probe = document.createElement("span");
-    probe.style.color = "";
-    probe.style.color = color;
-    return probe.style.color !== "";
   };
 
-  const parseAndValidateYaml = (yamlText) => {
-    if (typeof window.jsyaml === "undefined" || typeof window.jsyaml.load !== "function") {
-      throw new Error("js-yaml ライブラリの読み込みに失敗しました。");
+  const setPlaceholderSelect = (label) => {
+    clearSelectOptions();
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = label;
+    rulesetSelect.appendChild(option);
+    rulesetSelect.value = "";
+    rulesetSelect.disabled = true;
+  };
+
+  const updateSelectionUi = () => {
+    if (currentYamlError) {
+      currentMatchedPage = null;
+      currentSelectedRuleset = null;
+      currentPageNameEl.textContent = PLACEHOLDER_YAML_ERROR;
+      currentRulesetNameEl.textContent = PLACEHOLDER_EMPTY_RULESET;
+      setPlaceholderSelect(PLACEHOLDER_YAML_ERROR);
+      return;
     }
 
-    if (!yamlText.trim()) {
-      throw new Error("YAMLを入力してください。");
+    const matchedPage =
+      currentConfig && currentTabUrl ? findMatchingPage(currentConfig.pages, currentTabUrl) : null;
+
+    if (!matchedPage) {
+      currentMatchedPage = null;
+      currentSelectedRuleset = null;
+      currentPageNameEl.textContent = PLACEHOLDER_UNMATCHED;
+      currentRulesetNameEl.textContent = PLACEHOLDER_EMPTY_RULESET;
+      setPlaceholderSelect(PLACEHOLDER_UNMATCHED);
+      return;
     }
 
-    let parsed;
+    const urlKey = normalizeUrlKey(currentTabUrl);
+    const savedName = urlKey ? selectedRulesetsMap[urlKey] : null;
+    const selectedRuleset = resolveSelectedRuleset(matchedPage, savedName);
+
+    currentMatchedPage = matchedPage;
+    currentSelectedRuleset = selectedRuleset;
+    currentPageNameEl.textContent = matchedPage.name;
+    currentRulesetNameEl.textContent = selectedRuleset
+      ? selectedRuleset.name
+      : PLACEHOLDER_EMPTY_RULESET;
+
+    clearSelectOptions();
+    for (const rs of matchedPage.rulesets) {
+      const option = document.createElement("option");
+      option.value = rs.name;
+      option.textContent = rs.name;
+      rulesetSelect.appendChild(option);
+    }
+    rulesetSelect.value = selectedRuleset ? selectedRuleset.name : "";
+    rulesetSelect.disabled = isBusy || !selectedRuleset;
+  };
+
+  const syncConfigFromText = (yamlText, { showParseError = false } = {}) => {
     try {
-      parsed = window.jsyaml.load(yamlText);
+      currentConfig = parseAndValidateConfig(yamlText);
+      currentYamlError = null;
+      if (showingYamlParseError) {
+        showingYamlParseError = false;
+        setBoxMessage(errorBox, "", "");
+      }
+      updateSelectionUi();
+      return currentConfig;
     } catch (error) {
-      throw new Error(`YAML構文エラー: ${error.message}`);
+      currentConfig = null;
+      currentYamlError = error && error.message ? error.message : String(error);
+      updateSelectionUi();
+      if (showParseError) {
+        showingYamlParseError = true;
+        showError(currentYamlError);
+      }
+      return null;
     }
-
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("YAMLのルートは 'rules' キーを持つオブジェクトである必要があります。");
-    }
-
-    if (!Array.isArray(parsed.rules)) {
-      throw new Error("'rules' は配列で指定してください。");
-    }
-
-    let startNumber = DEFAULT_START_NUMBER;
-    if (parsed.startNumber !== undefined && parsed.startNumber !== null) {
-      if (
-        typeof parsed.startNumber !== "number" ||
-        !Number.isSafeInteger(parsed.startNumber) ||
-        parsed.startNumber < 0
-      ) {
-        throw new Error("'startNumber' は 0 以上の整数で指定してください。");
-      }
-      startNumber = parsed.startNumber;
-    }
-
-    let numberingMode = DEFAULT_NUMBERING_MODE;
-    if (parsed.numberingMode !== undefined && parsed.numberingMode !== null) {
-      if (
-        typeof parsed.numberingMode !== "string" ||
-        !VALID_NUMBERING_MODES.has(parsed.numberingMode)
-      ) {
-        throw new Error('\'numberingMode\' は "global" または "perRule" で指定してください。');
-      }
-      numberingMode = parsed.numberingMode;
-    }
-
-    let rounded = DEFAULT_ROUNDED;
-    if (parsed.rounded !== undefined && parsed.rounded !== null) {
-      if (typeof parsed.rounded !== "boolean") {
-        throw new Error("'rounded' は真偽値（true または false）で指定してください。");
-      }
-      rounded = parsed.rounded;
-    }
-
-    const rules = [];
-    const warnings = [];
-    const selectorValidator = document.createDocumentFragment();
-
-    parsed.rules.forEach((rawRule, index) => {
-      const ruleNo = index + 1;
-      if (!rawRule || typeof rawRule !== "object" || Array.isArray(rawRule)) {
-        warnings.push(`ルール #${ruleNo}: オブジェクトではないためスキップしました。`);
-        return;
-      }
-
-      if (typeof rawRule.selector !== "string" || !rawRule.selector.trim()) {
-        warnings.push(`ルール #${ruleNo}: 'selector' が未指定または空のためスキップしました。`);
-        return;
-      }
-
-      const selector = rawRule.selector.trim();
-      try {
-        selectorValidator.querySelector(selector);
-      } catch (selectorError) {
-        warnings.push(
-          `ルール #${ruleNo}: 不正なCSSセレクタ "${selector}" をスキップしました (${selectorError.message})。`
-        );
-        return;
-      }
-
-      let color = DEFAULT_COLOR;
-      if (rawRule.color !== undefined && rawRule.color !== null && String(rawRule.color).trim() !== "") {
-        const candidateColor = String(rawRule.color).trim();
-        if (isValidCssColor(candidateColor)) {
-          color = candidateColor;
-        } else {
-          warnings.push(
-            `ルール #${ruleNo}: 不正な色 "${candidateColor}" のためデフォルト色 (${DEFAULT_COLOR}) を使用します。`
-          );
-        }
-      }
-
-      let padding = DEFAULT_PADDING;
-      if (rawRule.padding !== undefined && rawRule.padding !== null && rawRule.padding !== "") {
-        const candidatePadding = Number(rawRule.padding);
-        if (Number.isFinite(candidatePadding) && candidatePadding >= 0) {
-          padding = candidatePadding;
-        } else {
-          warnings.push(
-            `ルール #${ruleNo}: 不正な padding "${rawRule.padding}" のためデフォルト値 (${DEFAULT_PADDING}) を使用します。`
-          );
-        }
-      }
-
-      let prefix = DEFAULT_PREFIX;
-      if (rawRule.prefix !== undefined && rawRule.prefix !== null) {
-        if (typeof rawRule.prefix !== "string") {
-          throw new Error(`ルール #${ruleNo}: 'prefix' は文字列で指定してください。`);
-        }
-        prefix = rawRule.prefix;
-      }
-
-      let suffix = DEFAULT_SUFFIX;
-      if (rawRule.suffix !== undefined && rawRule.suffix !== null) {
-        if (typeof rawRule.suffix !== "string") {
-          throw new Error(`ルール #${ruleNo}: 'suffix' は文字列で指定してください。`);
-        }
-        suffix = rawRule.suffix;
-      }
-
-      let text = DEFAULT_TEXT;
-      if (rawRule.text !== undefined && rawRule.text !== null) {
-        if (typeof rawRule.text !== "string") {
-          throw new Error(`ルール #${ruleNo}: 'text' は文字列で指定してください。`);
-        }
-        if (rawRule.text !== "") {
-          text = rawRule.text;
-        }
-      }
-
-      rules.push({ selector, color, padding, prefix, suffix, text });
-    });
-
-    if (rules.length === 0) {
-      const detail = warnings.length > 0 ? `\n${warnings.join("\n")}` : "";
-      throw new Error(`有効なルールがありません。${detail}`);
-    }
-
-    return { rules, startNumber, numberingMode, rounded, warnings };
   };
 
-  const saveYamlImmediate = (storageKey, value) => {
+  const enqueueStorageSet = (items, errorLogLabel, userErrorMessage) => {
     saveChain = saveChain.then(async () => {
       try {
-        await chrome.storage.local.set({ [storageKey]: value });
+        await chrome.storage.local.set(items);
       } catch (error) {
-        console.error("[Webpage Annotator] Failed to save YAML:", error);
-        showError("YAML設定を保存できませんでした。ストレージの空き容量や拡張機能の状態を確認してください。");
+        console.error(`[Webpage Annotator] ${errorLogLabel}:`, error);
+        showingYamlParseError = false;
+        showError(userErrorMessage);
       }
     });
     return saveChain;
   };
 
-  const flushPendingSave = () => {
-    if (!pendingSave) {
+  const saveYamlImmediate = (value) =>
+    enqueueStorageSet(
+      { [YAML_STORAGE_KEY]: value },
+      "Failed to save YAML",
+      "YAML設定を保存できませんでした。ストレージの空き容量や拡張機能の状態を確認してください。"
+    );
+
+  const saveSelectedRulesetsImmediate = (map) =>
+    enqueueStorageSet(
+      { [SELECTED_RULESETS_STORAGE_KEY]: { ...map } },
+      "Failed to save selected rulesets",
+      "ルールセットの選択状態を保存できませんでした。ストレージの空き容量や拡張機能の状態を確認してください。"
+    );
+
+  const cancelPendingYamlTimer = () => {
+    if (saveTimerId !== null) {
+      window.clearTimeout(saveTimerId);
+      saveTimerId = null;
+    }
+    pendingYamlSave = null;
+  };
+
+  const flushPendingYamlSave = () => {
+    if (pendingYamlSave === null) {
       return saveChain;
     }
-    const { storageKey, value } = pendingSave;
-    pendingSave = null;
-    if (saveTimerId !== null) {
-      window.clearTimeout(saveTimerId);
-      saveTimerId = null;
-    }
-    return saveYamlImmediate(storageKey, value);
+    const value = pendingYamlSave;
+    cancelPendingYamlTimer();
+    return saveYamlImmediate(value);
   };
 
-  const scheduleSaveYaml = (value) => {
+  const scheduleSaveAndSync = (value) => {
     if (saveTimerId !== null) {
       window.clearTimeout(saveTimerId);
     }
-    // 保存先は入力時点のURLに固定する（タブ切替中に別URLへ混入させない）
-    const storageKey = currentStorageKey;
-    pendingSave = { storageKey, value };
+    pendingYamlSave = value;
     saveTimerId = window.setTimeout(() => {
       saveTimerId = null;
-      pendingSave = null;
-      saveYamlImmediate(storageKey, value);
+      pendingYamlSave = null;
+      saveYamlImmediate(value);
+      syncConfigFromText(value, { showParseError: true });
     }, 200);
-  };
-
-  const restoreYaml = async (tab) => {
-    const seq = ++restoreSeq;
-    // 読み直しで未保存の入力を失わないよう、先に保留分を保存する
-    const pendingSavePromise = flushPendingSave();
-    let storageKey = STORAGE_KEY;
-    try {
-      await pendingSavePromise;
-      if (seq !== restoreSeq) {
-        return;
-      }
-      const activeTab = tab || (await getActiveTab());
-      storageKey = storageKeyForUrl(activeTab && activeTab.url);
-      // 旧バージョンのグローバル設定は、URL別の設定がない場合のみ引き継ぐ
-      const stored = await chrome.storage.local.get([storageKey, STORAGE_KEY]);
-      if (seq !== restoreSeq) {
-        return;
-      }
-      const value =
-        typeof stored[storageKey] === "string" ? stored[storageKey] : stored[STORAGE_KEY];
-      yamlInput.value = typeof value === "string" ? value : DEFAULT_YAML;
-    } catch (error) {
-      if (seq === restoreSeq) {
-        console.error("[Webpage Annotator] Failed to restore YAML:", error);
-        yamlInput.value = DEFAULT_YAML;
-      }
-    } finally {
-      if (seq === restoreSeq) {
-        currentStorageKey = storageKey;
-      }
-    }
   };
 
   const getActiveTab = async () => {
@@ -298,15 +222,53 @@
     return null;
   };
 
-  // サイドパネルは開いたままタブを切り替えられるため、表示中のURLが変わったら設定を読み直す
   const handleActiveTabChange = async () => {
+    const seq = ++syncSeq;
     const tab = await getActiveTab().catch(() => null);
-    if (storageKeyForUrl(tab && tab.url) === currentStorageKey) {
-      // 表示はそのままでよいが、別URL向けに進行中の復元があれば無効化する
-      restoreSeq += 1;
+    if (seq !== syncSeq) {
       return;
     }
-    await restoreYaml(tab);
+    const nextUrl = tab && typeof tab.url === "string" ? tab.url : null;
+    if (nextUrl === currentTabUrl) {
+      return;
+    }
+    currentTabUrl = nextUrl;
+    updateSelectionUi();
+  };
+
+  const restoreInitialState = async () => {
+    const seq = ++syncSeq;
+    let yamlText = DEFAULT_YAML;
+    let storedMap = {};
+    try {
+      const stored = await chrome.storage.local.get([
+        YAML_STORAGE_KEY,
+        SELECTED_RULESETS_STORAGE_KEY,
+      ]);
+      if (typeof stored[YAML_STORAGE_KEY] === "string") {
+        yamlText = stored[YAML_STORAGE_KEY];
+      }
+      const rawMap = stored[SELECTED_RULESETS_STORAGE_KEY];
+      if (rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)) {
+        storedMap = { ...rawMap };
+      }
+    } catch (error) {
+      console.error("[Webpage Annotator] Failed to restore state:", error);
+    }
+
+    selectedRulesetsMap = storedMap;
+    yamlInput.value = yamlText;
+    syncConfigFromText(yamlText, { showParseError: true });
+
+    const tab = await getActiveTab().catch((error) => {
+      console.error("[Webpage Annotator] Failed to query active tab:", error);
+      return null;
+    });
+    if (seq !== syncSeq) {
+      return;
+    }
+    currentTabUrl = tab && typeof tab.url === "string" ? tab.url : null;
+    updateSelectionUi();
   };
 
   const sendMessageToTab = async (tabId, message) => {
@@ -339,28 +301,51 @@
   };
 
   const setBusy = (busy) => {
+    isBusy = busy;
     applyBtn.disabled = busy;
     clearBtn.disabled = busy;
+    rulesetSelect.disabled = busy || !currentMatchedPage || Boolean(currentYamlError);
+  };
+
+  const applyRulesetToTab = async (tabId, ruleset) => {
+    const response = await sendMessageToTab(tabId, {
+      type: "APPLY_ANNOTATIONS",
+      rules: ruleset.rules,
+      startNumber: ruleset.startNumber,
+      numberingMode: ruleset.numberingMode,
+      rounded: ruleset.rounded,
+    });
+
+    if (!response || !response.ok) {
+      showError((response && response.error) || "描画処理で不明なエラーが発生しました。");
+      return;
+    }
+
+    const allWarnings = [...ruleset.warnings, ...(response.warnings || [])];
+    showStatus(`${ruleset.name} を適用しました（${response.count} 件の要素にオーバーレイを描画）。`);
+    if (allWarnings.length > 0) {
+      showWarning(allWarnings.join("\n"));
+    }
   };
 
   const handleApply = async () => {
     clearMessages();
     setBusy(true);
     const yamlText = yamlInput.value;
-    const storageKey = currentStorageKey;
     try {
       const tabResultPromise = getActiveTab().then(
         (tab) => ({ tab }),
         (error) => ({ error })
       );
-      await saveYamlImmediate(storageKey, yamlText);
-      let parsedResult;
-      try {
-        parsedResult = parseAndValidateYaml(yamlText);
-      } catch (error) {
-        showError(error.message);
+
+      cancelPendingYamlTimer();
+      await saveYamlImmediate(yamlText);
+
+      const parsedConfig = syncConfigFromText(yamlText, { showParseError: true });
+      if (!parsedConfig) {
         return;
       }
+
       const tabResult = await tabResultPromise;
       if (tabResult.error) {
         throw tabResult.error;
@@ -370,24 +355,93 @@
         showError("アクティブなタブが見つかりませんでした。");
         return;
       }
-      const response = await sendMessageToTab(tab.id, {
-        type: "APPLY_ANNOTATIONS",
-        rules: parsedResult.rules,
-        startNumber: parsedResult.startNumber,
-        numberingMode: parsedResult.numberingMode,
-        rounded: parsedResult.rounded,
-      });
 
-      if (!response || !response.ok) {
-        showError((response && response.error) || "描画処理で不明なエラーが発生しました。");
+      const targetUrl = typeof tab.url === "string" ? tab.url : null;
+      if (currentTabUrl === null) {
+        currentTabUrl = targetUrl;
+      }
+      updateSelectionUi();
+
+      const matchedPage = findMatchingPage(parsedConfig.pages, targetUrl);
+      if (!matchedPage) {
+        showError("現在のURLに一致するページ定義がありません。");
         return;
       }
 
-      const allWarnings = [...parsedResult.warnings, ...(response.warnings || [])];
-      showStatus(`${response.count} 件の要素にオーバーレイを描画しました。`);
-      if (allWarnings.length > 0) {
-        showWarning(allWarnings.join("\n"));
+      const urlKey = normalizeUrlKey(targetUrl);
+      const savedName = urlKey ? selectedRulesetsMap[urlKey] : null;
+      const ruleset = resolveSelectedRuleset(matchedPage, savedName);
+      if (!ruleset) {
+        showError("適用できるルールセットがありません。");
+        return;
       }
+
+      await applyRulesetToTab(tab.id, ruleset);
+    } catch (error) {
+      showError(formatTabError(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRulesetChange = async () => {
+    const requestedName = rulesetSelect.value;
+    clearMessages();
+    setBusy(true);
+    const yamlText = yamlInput.value;
+    try {
+      const tabResultPromise = getActiveTab().then(
+        (tab) => ({ tab }),
+        (error) => ({ error })
+      );
+
+      await flushPendingYamlSave();
+
+      const parsedConfig = syncConfigFromText(yamlText, { showParseError: true });
+      if (!parsedConfig) {
+        return;
+      }
+
+      const tabResult = await tabResultPromise;
+      if (tabResult.error) {
+        throw tabResult.error;
+      }
+      const tab = tabResult.tab;
+      if (!tab) {
+        showError("アクティブなタブが見つかりませんでした。");
+        return;
+      }
+
+      const targetUrl = typeof tab.url === "string" ? tab.url : null;
+      if (currentTabUrl === null) {
+        currentTabUrl = targetUrl;
+      }
+
+      const matchedPage = findMatchingPage(parsedConfig.pages, targetUrl);
+      if (!matchedPage) {
+        updateSelectionUi();
+        showError("現在のURLに一致するページ定義がありません。");
+        return;
+      }
+
+      const ruleset = resolveSelectedRuleset(matchedPage, requestedName);
+      if (!ruleset) {
+        updateSelectionUi();
+        showError("適用できるルールセットがありません。");
+        return;
+      }
+
+      const urlKey = normalizeUrlKey(targetUrl);
+      if (urlKey) {
+        selectedRulesetsMap = {
+          ...selectedRulesetsMap,
+          [urlKey]: ruleset.name,
+        };
+        await saveSelectedRulesetsImmediate(selectedRulesetsMap);
+      }
+
+      updateSelectionUi();
+      await applyRulesetToTab(tab.id, ruleset);
     } catch (error) {
       showError(formatTabError(error));
     } finally {
@@ -423,7 +477,7 @@
   };
 
   yamlInput.addEventListener("input", () => {
-    scheduleSaveYaml(yamlInput.value);
+    scheduleSaveAndSync(yamlInput.value);
   });
 
   yamlInput.addEventListener("keydown", (event) => {
@@ -433,6 +487,7 @@
     }
   });
 
+  rulesetSelect.addEventListener("change", handleRulesetChange);
   applyBtn.addEventListener("click", handleApply);
   clearBtn.addEventListener("click", handleClear);
 
@@ -449,17 +504,14 @@
 
   if (typeof window !== "undefined") {
     window.__webpageAnnotatorSidepanel = {
-      parseAndValidateYaml,
-      DEFAULT_COLOR,
-      DEFAULT_PADDING,
-      DEFAULT_START_NUMBER,
-      DEFAULT_NUMBERING_MODE,
-      DEFAULT_ROUNDED,
-      DEFAULT_PREFIX,
-      DEFAULT_SUFFIX,
-      DEFAULT_TEXT,
+      YAML_STORAGE_KEY,
+      SELECTED_RULESETS_STORAGE_KEY,
+      parseAndValidateConfig,
+      normalizeUrlKey,
+      findMatchingPage,
+      resolveSelectedRuleset,
     };
   }
 
-  restoreYaml();
+  restoreInitialState();
 })();

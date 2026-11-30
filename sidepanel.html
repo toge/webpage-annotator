@@ -92,6 +92,71 @@
       color: var(--muted);
     }
 
+    .selection-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+    }
+
+    .selection-meta {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 4px 8px;
+      font-size: 12px;
+      align-items: baseline;
+    }
+
+    .selection-label {
+      color: var(--muted);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .selection-value {
+      color: var(--text);
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .ruleset-control {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 2px;
+    }
+
+    .ruleset-control label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    #ruleset-select {
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    #ruleset-select:focus {
+      outline: 2px solid var(--primary);
+      outline-offset: -1px;
+    }
+
+    #ruleset-select:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
     .editor-section {
       display: flex;
       flex-direction: column;
@@ -216,6 +281,21 @@
       <p class="subtitle">YAMLで指定したCSSセレクタに枠線と連番バッジを描画します</p>
     </header>
 
+    <section class="selection-panel" aria-label="適用対象ルールセット">
+      <div class="selection-meta">
+        <span class="selection-label">ページパターン:</span>
+        <span id="current-page-name" class="selection-value">一致するページなし</span>
+        <span class="selection-label">選択中ルール:</span>
+        <span id="current-ruleset-name" class="selection-value">—</span>
+      </div>
+      <div class="ruleset-control">
+        <label for="ruleset-select">ルールセット選択</label>
+        <select id="ruleset-select" disabled>
+          <option value="">一致するページなし</option>
+        </select>
+      </div>
+    </section>
+
     <section class="editor-section">
       <label class="editor-label" for="yaml-input">
         <span>YAML設定</span>
@@ -234,6 +314,7 @@
   </main>
 
   <script src="lib/js-yaml.min.js"></script>
+  <script src="config.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>
