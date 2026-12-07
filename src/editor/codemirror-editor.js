@@ -6,6 +6,10 @@ import {
   indentMore,
   indentWithTab,
   insertNewlineAndIndent,
+  redo,
+  redoDepth,
+  undo,
+  undoDepth,
 } from "@codemirror/commands";
 import { yaml } from "@codemirror/lang-yaml";
 import {
@@ -14,7 +18,7 @@ import {
   syntaxHighlighting,
   syntaxTree,
 } from "@codemirror/language";
-import { Compartment, EditorState, Prec, RangeSetBuilder } from "@codemirror/state";
+import { Compartment, EditorState, Prec, RangeSetBuilder, Transaction } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -26,7 +30,11 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
-import { createYamlEditorAdapter as createAdapter } from "./yaml-editor-adapter.js";
+import {
+  createYamlEditorAdapter as createAdapter,
+  dispatchExternalValue,
+  externalUpdateAnnotation,
+} from "./yaml-editor-adapter.js";
 
 const YAML_NULL_REGEX = /^(?:null|Null|NULL|~)$/;
 const YAML_BOOL_REGEX = /^(?:true|True|TRUE|false|False|FALSE)$/;
@@ -253,11 +261,16 @@ export function getThemeExtension(isDark) {
     : [lightEditorTheme, syntaxHighlighting(lightHighlightStyle)];
 }
 
+export function getHistoryExtension() {
+  return history();
+}
+
 export function createCodeMirrorExtensions({
   isDark = false,
   readOnly = false,
   readOnlyCompartment,
   themeCompartment,
+  historyCompartment = new Compartment(),
   onApplyShortcut,
   onDocChanged,
 }) {
@@ -280,7 +293,7 @@ export function createCodeMirrorExtensions({
     highlightActiveLine(),
     highlightActiveLineGutter(),
     drawSelection(),
-    history(),
+    historyCompartment.of(getHistoryExtension()),
     indentUnit.of("  "),
     EditorState.tabSize.of(2),
     yamlScalarHighlighter,
@@ -308,6 +321,7 @@ export function createCodeMirrorExtensions({
   return {
     baseExtensions,
     getThemeExtension,
+    getHistoryExtension,
   };
 }
 
@@ -324,9 +338,11 @@ if (typeof window !== "undefined") {
     classifyYamlScalar,
     createCodeMirrorExtensions,
     getThemeExtension,
+    getHistoryExtension,
     _internals: {
       EditorState,
       Compartment,
+      Transaction,
       EditorView,
       keymap,
       indentUnit,
@@ -334,6 +350,13 @@ if (typeof window !== "undefined") {
       indentMore,
       indentLess,
       insertNewlineAndIndent,
+      history,
+      undo,
+      redo,
+      undoDepth,
+      redoDepth,
+      externalUpdateAnnotation,
+      dispatchExternalValue,
     },
   };
 }

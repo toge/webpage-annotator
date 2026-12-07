@@ -9000,6 +9000,125 @@ test("editor: CodeMirror バンドルで Tab / Shift+Tab（単一行・複数行
   assertEqual(applyShortcutCount, 2, "Mod-Enter と Ctrl-Enter の双方で onApplyShortcut が発火するべき");
 });
 
+test("editor: 外部 YAML 更新は Transaction.addToHistory(false) かつ履歴 compartment 再生成で Undo/Redo 履歴を初期化する", () => {
+  const { api } = loadEditorBundleInSandbox();
+  const {
+    EditorState,
+    Compartment,
+    Transaction,
+    undo,
+    redo,
+    undoDepth,
+    redoDepth,
+    externalUpdateAnnotation,
+    dispatchExternalValue,
+  } = api._internals;
+
+  const readOnlyCompartment = new Compartment();
+  const themeCompartment = new Compartment();
+  const historyCompartment = new Compartment();
+
+  const { baseExtensions, getHistoryExtension } = api.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment,
+    themeCompartment,
+    historyCompartment,
+    onApplyShortcut: () => true,
+    onDocChanged: () => {},
+  });
+
+  let state = EditorState.create({
+    doc: "",
+    extensions: baseExtensions,
+  });
+
+  const externalTransactions = [];
+  const applyExternal = (nextValue) => {
+    dispatchExternalValue(
+      (spec) => {
+        const tr = state.update(spec);
+        externalTransactions.push(tr);
+        state = tr.state;
+      },
+      {
+        currentValue: state.doc.toString(),
+        nextValue,
+        historyCompartment,
+        getHistoryExtension,
+      }
+    );
+  };
+
+  // 1) 初期読込（"" -> 初期 YAML）が Undo 履歴に残らないこと
+  const initialYaml = 'version: "1.0"\npages: []';
+  applyExternal(initialYaml);
+  assertEqual(state.doc.toString(), initialYaml, "初期 YAML が反映されるべき");
+  assertEqual(
+    externalTransactions.every(
+      (tr) =>
+        tr.annotation(externalUpdateAnnotation) === true &&
+        tr.annotation(Transaction.addToHistory) === false
+    ),
+    true,
+    "外部更新トランザクションには externalUpdateAnnotation と Transaction.addToHistory(false) が付与されるべき"
+  );
+  assertEqual(undoDepth(state), 0, "初期読込直後は undoDepth が 0 であるべき");
+  assertEqual(redoDepth(state), 0, "初期読込直後は redoDepth が 0 であるべき");
+  const undoAfterInit = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoAfterInit, false, "初期読込直後の undo は何もせず false を返すべき");
+  assertEqual(state.doc.toString(), initialYaml, "初期読込直後の undo で空に戻らないべき");
+
+  // 2) ローカルでユーザー編集し、Undo/Redo 履歴を積む
+  state = state.update({
+    changes: { from: state.doc.length, insert: "\n# local edit 1" },
+    userEvent: "input.type",
+  }).state;
+  state = state.update({
+    changes: { from: state.doc.length, insert: "\n# local edit 2" },
+    userEvent: "input.type",
+  }).state;
+  // 1 回 Undo して Redo 履歴も存在させる
+  const didLocalUndo = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(didLocalUndo, true, "ユーザー編集後は undo できるべき");
+  assertEqual(undoDepth(state) > 0 || redoDepth(state) > 0, true, "外部更新前はローカル履歴が存在するべき");
+
+  // 3) 別ウィンドウからの外部更新を反映 -> 既存 Undo/Redo 履歴が完全初期化されること
+  const remoteYaml = 'version: "1.0"\n# from remote window';
+  applyExternal(remoteYaml);
+  assertEqual(state.doc.toString(), remoteYaml, "外部更新 YAML が反映されるべき");
+  assertEqual(undoDepth(state), 0, "外部更新後は既存 undo 履歴が 0 に初期化されるべき");
+  assertEqual(redoDepth(state), 0, "外部更新後は既存 redo 履歴が 0 に初期化されるべき");
+  const undoAfterRemote = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  const redoAfterRemote = redo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoAfterRemote, false, "外部更新直後の undo は false を返すべき");
+  assertEqual(redoAfterRemote, false, "外部更新直後の redo は false を返すべき");
+  assertEqual(state.doc.toString(), remoteYaml, "外部更新直後の undo/redo で古い設定へ戻らないべき");
+
+  // 4) 外部更新後の新規ユーザー編集は正常に Undo/Redo でき、外部更新直後の内容で止まること
+  const afterNewEdit = remoteYaml + "\n# user edit after sync";
+  state = state.update({
+    changes: { from: state.doc.length, insert: "\n# user edit after sync" },
+    userEvent: "input.type",
+  }).state;
+  assertEqual(undoDepth(state), 1, "外部更新後の新規編集は undo 履歴に積まれるべき");
+
+  const undoNewEdit = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoNewEdit, true, "外部更新後の新規編集は undo できるべき");
+  assertEqual(state.doc.toString(), remoteYaml, "undo で外部更新直後の内容に戻るべき");
+  const undoPastRemote = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoPastRemote, false, "外部更新より前の状態へは undo できないべき");
+
+  const redoNewEdit = redo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(redoNewEdit, true, "外部更新後の新規編集は redo できるべき");
+  assertEqual(state.doc.toString(), afterNewEdit, "redo で新規編集後へ戻るべき");
+
+  // 5) 現在値と同一のテキストによる外部再同期でも既存履歴を初期化する
+  applyExternal(afterNewEdit);
+  assertEqual(undoDepth(state), 0, "同一テキストの外部再同期でも undo 履歴が初期化されるべき");
+  assertEqual(redoDepth(state), 0, "同一テキストの外部再同期でも redo 履歴が初期化されるべき");
+});
+
 test("editor: textarea-editor-adapter の契約（getValue / setValue emit 制御 / setReadOnly / subscribe / focus / destroy / matchMedia 追従）", () => {
   const mockWin = {};
   const mockDoc = {};

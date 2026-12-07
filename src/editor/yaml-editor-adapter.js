@@ -1,7 +1,31 @@
-import { Annotation, Compartment, EditorState } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 
 export const externalUpdateAnnotation = Annotation.define();
+
+export function dispatchExternalValue(
+  dispatch,
+  { currentValue, nextValue, historyCompartment, getHistoryExtension }
+) {
+  const externalAnnotations = [
+    externalUpdateAnnotation.of(true),
+    Transaction.addToHistory.of(false),
+  ];
+  const resetSpec = {
+    annotations: externalAnnotations,
+    effects: historyCompartment.reconfigure([]),
+  };
+  if (nextValue !== currentValue) {
+    resetSpec.changes = { from: 0, to: currentValue.length, insert: nextValue };
+  }
+  dispatch(resetSpec);
+  if (typeof getHistoryExtension === "function") {
+    dispatch({
+      annotations: externalAnnotations,
+      effects: historyCompartment.reconfigure(getHistoryExtension()),
+    });
+  }
+}
 
 function applyReadOnlyAttributes(container, readOnly) {
   if (!container) {
@@ -40,6 +64,7 @@ export function createYamlEditorAdapter({
   const subscribers = new Set();
   const readOnlyCompartment = new Compartment();
   const themeCompartment = new Compartment();
+  const historyCompartment = new Compartment();
 
   let currentReadOnly = Boolean(readOnly);
   let destroyed = false;
@@ -54,11 +79,12 @@ export function createYamlEditorAdapter({
     typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
   let isDarkTheme = Boolean(mediaQuery && mediaQuery.matches);
 
-  const { baseExtensions, getThemeExtension } = createExtensions({
+  const { baseExtensions, getThemeExtension, getHistoryExtension } = createExtensions({
     isDark: isDarkTheme,
     readOnly: currentReadOnly,
     readOnlyCompartment,
     themeCompartment,
+    historyCompartment,
     onApplyShortcut: () => {
       if (destroyed) {
         return false;
@@ -131,15 +157,25 @@ export function createYamlEditorAdapter({
       }
       const nextValue = String(value ?? "");
       const currentValue = view.state.doc.toString();
-      if (nextValue !== currentValue) {
+      const hasDocChange = nextValue !== currentValue;
+
+      if (!emit) {
+        dispatchExternalValue((spec) => view.dispatch(spec), {
+          currentValue,
+          nextValue,
+          historyCompartment,
+          getHistoryExtension,
+        });
+        return;
+      }
+
+      if (hasDocChange) {
         view.dispatch({
           changes: { from: 0, to: currentValue.length, insert: nextValue },
           annotations: externalUpdateAnnotation.of(true),
         });
       }
-      if (emit) {
-        notifySubscribers(nextValue);
-      }
+      notifySubscribers(nextValue);
     },
 
     setReadOnly(nextReadOnly) {
