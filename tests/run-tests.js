@@ -8792,6 +8792,517 @@ test("sidepanel: displays content fontSize cap warning without treating it as er
   );
 });
 
+const loadEditorBundleInSandbox = () => {
+  const bundleSource = readTextFile("lib/sidepanel-editor.bundle.js");
+  const mockWin = {};
+  const mockDoc = { documentElement: { style: {} } };
+  const mockNav = { userAgent: "Mozilla/5.0 Chrome/120.0.0.0", platform: "Linux" };
+  const fn = new Function("window", "self", "document", "navigator", bundleSource);
+  fn(mockWin, mockWin, mockDoc, mockNav);
+  return {
+    bundleSource,
+    api: mockWin.__webpageAnnotatorEditor,
+  };
+};
+
+test("editor: lib/sidepanel-editor.bundle.js と sidepanel.html が MV3 CSP に準拠しローカルバンドル構成である", () => {
+  const bundleSource = readTextFile("lib/sidepanel-editor.bundle.js");
+  assertEqual(bundleSource.length > 0, true, "バンドルが空でないべき");
+  assertEqual(/\beval\s*\(/.test(bundleSource), false, "バンドルに eval() を含まないべき");
+  assertEqual(
+    /\bnew\s+Function\s*\(/.test(bundleSource),
+    false,
+    "バンドルに new Function() を含まないべき"
+  );
+
+  const html = readTextFile("sidepanel.html");
+  assertEqual(
+    html.includes('<div id="yaml-editor"'),
+    true,
+    "sidepanel.html に CodeMirror 用コンテナ #yaml-editor が存在するべき"
+  );
+  assertEqual(
+    html.includes('<script src="lib/sidepanel-editor.bundle.js"></script>'),
+    true,
+    "sidepanel.html がローカルの lib/sidepanel-editor.bundle.js を読み込むべき"
+  );
+  const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assertEqual(scriptTags.length > 0, true, "sidepanel.html に script タグが存在するべき");
+  for (const [, attrs, body] of scriptTags) {
+    assertEqual(
+      body.trim(),
+      "",
+      `sidepanel.html にインラインスクリプトを含まないべき (attrs=${attrs})`
+    );
+    const srcMatch = attrs.match(/\bsrc=["']([^"']+)["']/i);
+    assertEqual(Boolean(srcMatch), true, "全 script タグが src 属性を持つべき");
+    assertEqual(
+      /^https?:\/\//i.test(srcMatch[1]),
+      false,
+      `外部 CDN スクリプトを読み込まないべき: ${srcMatch[1]}`
+    );
+  }
+});
+
+test("editor: CodeMirror バンドルが YAML 構文解析・スカラー分類・行番号・テーマ切替・2スペースインデントを構成できる", () => {
+  const { api } = loadEditorBundleInSandbox();
+  assertEqual(typeof api.createYamlEditorAdapter, "function", "createYamlEditorAdapter が公開されるべき");
+  assertEqual(typeof api.classifyYamlScalar, "function", "classifyYamlScalar が公開されるべき");
+
+  assertEqual(api.classifyYamlScalar("true"), "bool", "true は bool として分類されるべき");
+  assertEqual(api.classifyYamlScalar("false"), "bool", "false は bool として分類されるべき");
+  assertEqual(api.classifyYamlScalar("null"), "null", "null は null として分類されるべき");
+  assertEqual(api.classifyYamlScalar("~"), "null", "~ は null として分類されるべき");
+  assertEqual(api.classifyYamlScalar("42"), "number", "整数は number として分類されるべき");
+  assertEqual(api.classifyYamlScalar("-3.14"), "number", "小数は number として分類されるべき");
+  assertEqual(api.classifyYamlScalar("0x10"), "number", "16進数は number として分類されるべき");
+  assertEqual(api.classifyYamlScalar("#FF3B30"), null, "通常文字列は null 分類であるべき");
+
+  const { EditorState, Compartment, EditorView, indentUnit, syntaxTree } = api._internals;
+  const readOnlyCompartment = new Compartment();
+  const themeCompartment = new Compartment();
+  const { baseExtensions, getThemeExtension } = api.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment,
+    themeCompartment,
+    onApplyShortcut: () => true,
+    onDocChanged: () => {},
+  });
+
+  const sampleYaml = [
+    '# comment line',
+    'version: "1.0"',
+    'pages:',
+    '  - name: "demo"',
+    '    rounded: true',
+    '    fontSize: 14',
+    '    text: null',
+  ].join("\n");
+
+  const lightState = EditorState.create({
+    doc: sampleYaml,
+    extensions: baseExtensions,
+  });
+
+  assertEqual(lightState.facet(indentUnit), "  ", "インデント単位はスペース2文字であるべき");
+  assertEqual(lightState.tabSize, 2, "tabSize は 2 であるべき");
+  assertEqual(lightState.facet(EditorView.darkTheme), false, "ライトテーマ初期化時は darkTheme が false であるべき");
+
+  const nodeNames = new Set();
+  syntaxTree(lightState).iterate({
+    enter: (node) => {
+      nodeNames.add(node.name);
+    },
+  });
+  assertEqual(nodeNames.has("Comment"), true, "YAML コメントが解析されるべき");
+  assertEqual(nodeNames.has("Key"), true, "YAML キーが解析されるべき");
+  assertEqual(nodeNames.has("QuotedLiteral"), true, "YAML 文字列が解析されるべき");
+  assertEqual(nodeNames.has("Literal"), true, "YAML スカラーリテラルが解析されるべき");
+  assertEqual(nodeNames.has("BlockSequence"), true, "YAML リスト構造が解析されるべき");
+
+  // ダークテーマへ切り替え
+  const darkState = lightState.update({
+    effects: themeCompartment.reconfigure(getThemeExtension(true)),
+  }).state;
+  assertEqual(darkState.facet(EditorView.darkTheme), true, "ダークテーマ切替後は darkTheme が true になるべき");
+});
+
+test("editor: CodeMirror バンドルで Tab / Shift+Tab（単一行・複数行）・Enter オートインデント・Ctrl/Cmd+Enter が動作し readOnly 時は編集を抑止する", () => {
+  const { api } = loadEditorBundleInSandbox();
+  const {
+    EditorState,
+    Compartment,
+    EditorView,
+    keymap,
+    indentMore,
+    indentLess,
+    insertNewlineAndIndent,
+  } = api._internals;
+
+  const readOnlyCompartment = new Compartment();
+  const themeCompartment = new Compartment();
+  let applyShortcutCount = 0;
+
+  const { baseExtensions } = api.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment,
+    themeCompartment,
+    onApplyShortcut: () => {
+      applyShortcutCount += 1;
+      return true;
+    },
+    onDocChanged: () => {},
+  });
+
+  const runCommand = (doc, anchor, head, command, { readOnly = false } = {}) => {
+    let state = EditorState.create({
+      doc,
+      selection: { anchor, head },
+      extensions: baseExtensions,
+    });
+    if (readOnly) {
+      state = state.update({
+        effects: readOnlyCompartment.reconfigure([
+          EditorState.readOnly.of(true),
+          EditorView.editable.of(false),
+        ]),
+      }).state;
+    }
+    const handled = command({
+      state,
+      dispatch: (tr) => {
+        state = tr.state;
+      },
+    });
+    return { handled, doc: state.doc.toString(), state };
+  };
+
+  // 単一行 Tab / Shift+Tab
+  const singleTab = runCommand("pages:\n  - name: a", 9, 9, indentMore);
+  assertEqual(singleTab.handled, true, "単一行 Tab でインデントが実行されるべき");
+  assertEqual(singleTab.doc, "pages:\n    - name: a", "単一行 Tab でスペース2文字インデントされるべき");
+
+  const singleShiftTab = runCommand("pages:\n    - name: a", 11, 11, indentLess);
+  assertEqual(singleShiftTab.handled, true, "単一行 Shift+Tab でアンインデントが実行されるべき");
+  assertEqual(singleShiftTab.doc, "pages:\n  - name: a", "単一行 Shift+Tab でスペース2文字解除されるべき");
+
+  // 複数行選択 Tab / Shift+Tab
+  const multiTab = runCommand("foo: 1\nbar: 2\nbaz: 3", 0, 13, indentMore);
+  assertEqual(multiTab.doc, "  foo: 1\n  bar: 2\nbaz: 3", "複数行選択 Tab で選択行が一括インデントされるべき");
+
+  const multiShiftTab = runCommand("  foo: 1\n  bar: 2\nbaz: 3", 0, 17, indentLess);
+  assertEqual(multiShiftTab.doc, "foo: 1\nbar: 2\nbaz: 3", "複数行選択 Shift+Tab で選択行が一括アンインデントされるべき");
+
+  // Enter オートインデント
+  const enterSource = 'pages:\n  - name: "a"\n    rules:';
+  const enterResult = runCommand(enterSource, enterSource.length, enterSource.length, insertNewlineAndIndent);
+  assertEqual(
+    enterResult.doc,
+    'pages:\n  - name: "a"\n    rules:\n    ',
+    "Enter 改行時に現在行のインデントが維持されるべき"
+  );
+
+  // readOnly 時は Tab / Shift+Tab 編集が抑止される
+  const roTab = runCommand("foo: 1", 0, 0, indentMore, { readOnly: true });
+  assertEqual(roTab.handled, false, "readOnly 時は indentMore が false を返すべき");
+  assertEqual(roTab.doc, "foo: 1", "readOnly 時はドキュメントが変化しないべき");
+
+  // Mod-Enter / Ctrl-Enter キーバインドが最高優先で登録され onApplyShortcut を発火する
+  const bindings = singleTab.state.facet(keymap).flat();
+  const modEnterBinding = bindings.find((b) => b && b.key === "Mod-Enter");
+  const ctrlEnterBinding = bindings.find((b) => b && b.key === "Ctrl-Enter");
+  assertEqual(Boolean(modEnterBinding), true, "Mod-Enter キーバインドが登録されるべき");
+  assertEqual(Boolean(ctrlEnterBinding), true, "Ctrl-Enter キーバインドが登録されるべき");
+  assertEqual(modEnterBinding.run(), true, "Mod-Enter 実行で true を返すべき");
+  assertEqual(ctrlEnterBinding.run(), true, "Ctrl-Enter 実行で true を返すべき");
+  assertEqual(applyShortcutCount, 2, "Mod-Enter と Ctrl-Enter の双方で onApplyShortcut が発火するべき");
+});
+
+test("editor: textarea-editor-adapter の契約（getValue / setValue emit 制御 / setReadOnly / subscribe / focus / destroy / matchMedia 追従）", () => {
+  const mockWin = {};
+  const mockDoc = {};
+  const adapterSource = readTextFile("src/editor/textarea-editor-adapter.js");
+  new Function("window", "document", adapterSource)(mockWin, mockDoc);
+
+  const mediaListeners = [];
+  const mockMediaQuery = {
+    matches: false,
+    addEventListener: (_type, listener) => mediaListeners.push(listener),
+    removeEventListener: (_type, listener) => {
+      const idx = mediaListeners.indexOf(listener);
+      if (idx >= 0) mediaListeners.splice(idx, 1);
+    },
+  };
+
+  const textarea = new MockElement("textarea", { id: "yaml-input", connected: true });
+  let shortcutCalls = 0;
+  const adapter = mockWin.__webpageAnnotatorEditor.createYamlEditorAdapter({
+    container: textarea,
+    initialValue: "version: \"1.0\"",
+    readOnly: true,
+    onApplyShortcut: () => {
+      shortcutCalls += 1;
+    },
+    matchMedia: () => mockMediaQuery,
+  });
+
+  assertEqual(adapter.getValue(), 'version: "1.0"', "初期値が反映されるべき");
+  assertEqual(textarea.disabled, true, "初期 readOnly: true が反映されるべき");
+  assertEqual(textarea.getAttribute("aria-readonly"), "true", "aria-readonly が設定されるべき");
+  assertEqual(adapter.getStateInfo().isDarkTheme, false, "初期テーマはライトであるべき");
+
+  // ダークモード切替
+  for (const listener of mediaListeners) {
+    listener({ matches: true });
+  }
+  assertEqual(adapter.getStateInfo().isDarkTheme, true, "matchMedia change でダークテーマに追従するべき");
+
+  // readOnly 中は focus されない
+  adapter.focus();
+  assertEqual(Boolean(textarea._focused), false, "readOnly 中は focus しないべき");
+
+  adapter.setReadOnly(false);
+  assertEqual(textarea.disabled, false, "setReadOnly(false) で編集可能になるべき");
+  adapter.focus();
+  assertEqual(textarea._focused, true, "編集可能時は focus() が要素へ委譲されるべき");
+
+  const received = [];
+  const unsubscribe = adapter.subscribe((val) => received.push(val));
+
+  // emit: false では購読コールバックが発火しない
+  adapter.setValue("external-update", { emit: false });
+  assertEqual(adapter.getValue(), "external-update", "外部反映で値が更新されるべき");
+  assertEqual(received.length, 0, "emit: false では購読コールバックが発火しないべき");
+
+  // emit: true では購読コールバックが発火する
+  adapter.setValue("emitted-update", { emit: true });
+  assertDeepEqual(received, ["emitted-update"], "emit: true では購読コールバックが発火するべき");
+
+  // ユーザー input イベントで購読コールバックが発火する
+  textarea.value = "user-typed";
+  textarea.dispatchEvent("input");
+  assertDeepEqual(received, ["emitted-update", "user-typed"], "input イベントで購読コールバックが発火するべき");
+
+  // Ctrl+Enter / Cmd+Enter で onApplyShortcut が呼ばれる
+  let prevented = 0;
+  textarea.dispatchEvent("keydown", { ctrlKey: true, key: "Enter", preventDefault: () => { prevented += 1; } });
+  textarea.dispatchEvent("keydown", { metaKey: true, key: "Enter", preventDefault: () => { prevented += 1; } });
+  assertEqual(shortcutCalls, 2, "Ctrl+Enter と Cmd+Enter で onApplyShortcut が呼ばれるべき");
+  assertEqual(prevented, 2, "ショートカット発火時は preventDefault() が呼ばれるべき");
+
+  // unsubscribe と destroy 後は通知されない
+  unsubscribe();
+  textarea.value = "after-unsub";
+  textarea.dispatchEvent("input");
+  assertEqual(received.length, 2, "unsubscribe 後は通知されないべき");
+
+  adapter.destroy();
+  assertEqual(mediaListeners.length, 0, "destroy() で matchMedia リスナーが解除されるべき");
+  textarea.dispatchEvent("keydown", { ctrlKey: true, key: "Enter", preventDefault: () => {} });
+  assertEqual(shortcutCalls, 2, "destroy() 後はショートカットが発火しないべき");
+});
+
+test("sidepanel: window.__webpageAnnotatorEditor が存在しない時はフォールバック編集せず明示エラー＋読み取り専用ロックにする", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    disableEditorBundle: true,
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  const snapshot = env.sidepanel.getStateSnapshot();
+  assertEqual(snapshot.editorLoadFailed, true, "editorLoadFailed が true であるべき");
+  assertEqual(snapshot.isEditorReadOnly, true, "isEditorReadOnly が true であるべき");
+  assertEqual(env.elements["yaml-input"].disabled, true, "エディタコンテナが無効化されるべき");
+  assertEqual(
+    env.elements["yaml-input"].getAttribute("aria-readonly"),
+    "true",
+    "aria-readonly が true であるべき"
+  );
+  assertEqual(env.elements["apply-btn"].disabled, true, "描画適用ボタンが無効であるべき");
+  assertEqual(env.elements["clear-btn"].disabled, true, "クリアボタンが無効であるべき");
+  assertEqual(env.elements["ruleset-select"].disabled, true, "ルールセット選択が無効であるべき");
+  assertEqual(
+    env.elements["error-message"].textContent.includes("YAMLエディタモジュールの読み込みに失敗しました"),
+    true,
+    "明示エラーメッセージが表示されるべき"
+  );
+  assertEqual(env.storageSets.length, 0, "ストレージへ書き込みが発生しないべき");
+});
+
+test("sidepanel: エディタ初期化例外時はフォールバック編集せず明示エラー＋読み取り専用ロックにする", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    editorApi: {
+      createYamlEditorAdapter: () => {
+        throw new Error("CodeMirror init boom");
+      },
+    },
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  const snapshot = env.sidepanel.getStateSnapshot();
+  assertEqual(snapshot.editorLoadFailed, true, "初期化例外時は editorLoadFailed が true であるべき");
+  assertEqual(snapshot.isEditorReadOnly, true, "初期化例外時は読み取り専用であるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "適用ボタンは無効であるべき");
+  assertEqual(
+    env.elements["error-message"].textContent.includes("CodeMirror init boom"),
+    true,
+    "初期化失敗の詳細エラーが表示されるべき"
+  );
+});
+
+test("sidepanel: 読込中・読込失敗・移行確認中・適用処理中 (isBusy) でエディタが読み取り専用になり、復帰時に解除される", () => {
+  // 1) 適用処理中 (isBusy) でエディタが読み取り専用になり、完了後に解除される
+  let releaseSave = () => {};
+  let blockSave = false;
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetGate: async () => {
+      if (blockSave) {
+        blockSave = false;
+        await new Promise((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+    },
+  });
+  // 読込完了前は readOnly
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, true, "読込中はエディタが読み取り専用であるべき");
+  assertEqual(env.elements["yaml-input"].disabled, true, "読込中は disabled であるべき");
+
+  flushMicrotasks();
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, false, "読込完了後は編集可能になるべき");
+  assertEqual(env.elements["yaml-input"].disabled, false, "読込完了後は disabled が解除されるべき");
+
+  // 適用処理中 (isBusy)
+  blockSave = true;
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(env.sidepanel.getStateSnapshot().isBusy, true, "適用処理中は isBusy が true であるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, true, "適用処理中はエディタが読み取り専用になるべき");
+  assertEqual(env.elements["yaml-input"].disabled, true, "適用処理中は disabled になるべき");
+  assertEqual(
+    env.elements["yaml-input"].getAttribute("aria-readonly"),
+    "true",
+    "適用処理中は aria-readonly=true になるべき"
+  );
+
+  releaseSave();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.sidepanel.getStateSnapshot().isBusy, false, "適用完了後は isBusy が false であるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, false, "適用完了後は読み取り専用が解除されるべき");
+  assertEqual(env.elements["yaml-input"].disabled, false, "適用完了後は disabled が解除されるべき");
+
+  // 2) ストレージ読込失敗時は読み取り専用
+  const errEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    storageGetError: "disk error",
+  });
+  flushMicrotasks();
+  assertEqual(errEnv.sidepanel.getStateSnapshot().isEditorReadOnly, true, "読込失敗時は読み取り専用であるべき");
+  assertEqual(errEnv.elements["yaml-input"].disabled, true, "読込失敗時は disabled であるべき");
+
+  // 3) 移行確認中は読み取り専用
+  const migEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    storageData: { yamlConfig: 'rules:\n  - selector: "a"\n' },
+  });
+  flushMicrotasks();
+  assertEqual(migEnv.sidepanel.getStateSnapshot().isEditorReadOnly, true, "移行確認中は読み取り専用であるべき");
+  assertEqual(migEnv.elements["yaml-input"].disabled, true, "移行確認中は disabled であるべき");
+});
+
+test("sidepanel: 外部更新（初期ロード・chrome.storage.onChanged・最新読込）は setValue(emit:false) で反映し自動保存を再発火しない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "gen-1",
+    },
+  });
+
+  const spyCalls = [];
+  const createSpyEditorApi = () => {
+    const adapterSource = readTextFile("src/editor/textarea-editor-adapter.js");
+    const tmpWin = {};
+    new Function("window", "document", adapterSource)(tmpWin, {});
+    const baseCreate = tmpWin.__webpageAnnotatorEditor.createYamlEditorAdapter;
+    return {
+      createYamlEditorAdapter: (opts) => {
+        const inner = baseCreate(opts);
+        return {
+          ...inner,
+          setValue: (value, setOpts) => {
+            spyCalls.push({ value, emit: setOpts ? setOpts.emit : undefined });
+            return inner.setValue(value, setOpts);
+          },
+        };
+      },
+    };
+  };
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabUrl: "http://localhost/area",
+    editorApi: createSpyEditorApi(),
+  });
+  flushMicrotasks();
+
+  assertEqual(spyCalls.length >= 1, true, "初期ロードで setValue が呼ばれるべき");
+  assertEqual(spyCalls[spyCalls.length - 1].emit, false, "初期ロードの setValue は emit: false であるべき");
+
+  // パネル A から保存 -> パネル B に chrome.storage.onChanged で反映
+  const setsBeforeSync = sharedHub.storageSets.length;
+  const updatedFromA = MULTI_PAGE_YAML.replace("画面構成説明", "外部更新テスト");
+  panelA.elements["yaml-input"].value = updatedFromA;
+  panelA.elements["yaml-input"].dispatchEvent("input");
+  panelA.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, setsBeforeSync + 1, "パネルAの保存のみ1回記録されるべき");
+  assertEqual(panelB.elements["yaml-input"].value, updatedFromA, "パネルBに外部更新が反映されるべき");
+  assertEqual(spyCalls[spyCalls.length - 1].emit, false, "onChanged 反映時の setValue は emit: false であるべき");
+
+  // パネル B のタイマーを実行しても再保存（再放送）されない
+  const setsAfterSync = sharedHub.storageSets.length;
+  panelB.runTimers();
+  flushMicrotasks();
+  assertEqual(
+    sharedHub.storageSets.length,
+    setsAfterSync,
+    "外部更新反映後にパネルBから不要な自動保存が再発火しないべき"
+  );
+});
+
+test("sidepanel: Ctrl+Enter / Cmd+Enter で描画適用が発火し、ラベルクリックでエディタへフォーカスする", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 10,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  // ラベルクリックで focus が呼ばれる
+  env.elements["yaml-editor-label"].dispatchEvent("click");
+  assertEqual(env.elements["yaml-input"]._focused, true, "ラベルクリックでエディタにフォーカスするべき");
+
+  // Ctrl+Enter で適用
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    ctrlKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 1, "Ctrl+Enter で描画適用が実行されるべき");
+
+  // Cmd+Enter でも適用
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    metaKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 2, "Cmd+Enter でも描画適用が実行されるべき");
+});
+
 let passed = 0;
 let failed = 0;
 
