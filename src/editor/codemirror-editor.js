@@ -1,4 +1,12 @@
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentLess,
+  indentMore,
+  indentWithTab,
+  insertNewlineAndIndent,
+} from "@codemirror/commands";
 import { yaml } from "@codemirror/lang-yaml";
 import {
   HighlightStyle,
@@ -6,7 +14,7 @@ import {
   syntaxHighlighting,
   syntaxTree,
 } from "@codemirror/language";
-import { EditorState, Prec, RangeSetBuilder } from "@codemirror/state";
+import { Compartment, EditorState, Prec, RangeSetBuilder } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -314,5 +322,18 @@ if (typeof window !== "undefined") {
   window.__webpageAnnotatorEditor = {
     createYamlEditorAdapter,
     classifyYamlScalar,
+    createCodeMirrorExtensions,
+    getThemeExtension,
+    _internals: {
+      EditorState,
+      Compartment,
+      EditorView,
+      keymap,
+      indentUnit,
+      syntaxTree,
+      indentMore,
+      indentLess,
+      insertNewlineAndIndent,
+    },
   };
 }
