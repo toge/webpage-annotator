@@ -221,6 +221,150 @@ const createConfigEnv = (jsyaml) => {
   };
 };
 
+const createSharedStorageHub = (options = {}) => {
+  const storageData = { ...(options.storageData || {}) };
+  const storageSets = options.storageSets || [];
+  let storageGetError = options.storageGetError || null;
+  let storageSetError = options.storageSetError || null;
+  const storageGetGate = options.storageGetGate;
+  const storageSetGate = options.storageSetGate;
+
+  const createEvent = () => {
+    const listeners = [];
+    return {
+      addListener: (listener) => listeners.push(listener),
+      fire: (...args) => {
+        for (const listener of [...listeners]) {
+          listener(...args);
+        }
+      },
+    };
+  };
+
+  const onChanged = createEvent();
+  const runtimeOnMessage = createEvent();
+  let suppressOnChanged = false;
+  const deferredOnChangedEvents = [];
+
+  const storageLocal = {
+    get: async (keys) => {
+      const getErr = typeof storageGetError === "function" ? storageGetError(keys) : storageGetError;
+      if (getErr) {
+        throw new Error(getErr);
+      }
+      if (storageGetGate) {
+        await storageGetGate(keys);
+      }
+      if (keys === null || keys === undefined) {
+        return { ...storageData };
+      }
+      const keyList = Array.isArray(keys) ? keys : [keys];
+      const result = {};
+      for (const key of keyList) {
+        if (Object.prototype.hasOwnProperty.call(storageData, key)) {
+          result[key] = storageData[key];
+        }
+      }
+      return result;
+    },
+    set: async (items) => {
+      const setErr = typeof storageSetError === "function" ? storageSetError(items) : storageSetError;
+      if (setErr) {
+        throw new Error(setErr);
+      }
+      if (storageSetGate) {
+        await storageSetGate(items);
+      }
+      const changes = {};
+      for (const [key, value] of Object.entries(items)) {
+        const oldValue = Object.prototype.hasOwnProperty.call(storageData, key)
+          ? storageData[key]
+          : undefined;
+        storageData[key] = value;
+        changes[key] = { oldValue, newValue: value };
+      }
+      storageSets.push(items);
+      if (suppressOnChanged) {
+        deferredOnChangedEvents.push([changes, "local"]);
+      } else {
+        onChanged.fire(changes, "local");
+      }
+    },
+  };
+
+  const bgChrome = {
+    storage: {
+      local: storageLocal,
+      onChanged,
+    },
+    sidePanel: {
+      setPanelBehavior: async () => {},
+    },
+    runtime: {
+      onInstalled: createEvent(),
+      onStartup: createEvent(),
+      onMessage: runtimeOnMessage,
+    },
+  };
+
+  const bgGlobal = {};
+  const bgSource = readTextFile("background.js");
+  if (options.disableImportScripts === true) {
+    const bgFn = new Function("chrome", "globalThis", bgSource);
+    bgFn(bgChrome, bgGlobal);
+  } else {
+    const bgImportScripts = (...paths) => {
+      for (const relPath of paths) {
+        const normalized = String(relPath).replace(/^\.\//, "");
+        if (normalized === "lib/js-yaml.min.js") {
+          bgGlobal.jsyaml = options.jsyaml || jsyaml;
+        } else {
+          const scriptSource = readTextFile(normalized);
+          const scriptFn = new Function("globalThis", "self", scriptSource);
+          scriptFn(bgGlobal, bgGlobal);
+        }
+      }
+    };
+    const bgFn = new Function("chrome", "globalThis", "importScripts", bgSource);
+    bgFn(bgChrome, bgGlobal, bgImportScripts);
+  }
+
+  const sendRuntimeMessage = (message) =>
+    new Promise((resolve) => {
+      let responded = false;
+      runtimeOnMessage.fire(message, {}, (response) => {
+        if (!responded) {
+          responded = true;
+          resolve(response);
+        }
+      });
+    });
+
+  return {
+    storageData,
+    storageSets,
+    storageLocal,
+    onChanged,
+    sendRuntimeMessage,
+    background: bgGlobal.__webpageAnnotatorBackground,
+    setSuppressOnChanged: (suppressed) => {
+      suppressOnChanged = Boolean(suppressed);
+    },
+    flushDeferredOnChanged: () => {
+      const pending = deferredOnChangedEvents.splice(0, deferredOnChangedEvents.length);
+      for (const [changes, area] of pending) {
+        onChanged.fire(changes, area);
+      }
+    },
+    setStorageGetError: (err) => {
+      storageGetError = err;
+    },
+    setStorageSetError: (err) => {
+      storageSetError = err;
+    },
+  };
+};
+
 const createSidepanelEnv = (
   jsyaml,
   sentMessages = [],
@@ -235,7 +379,24 @@ const createSidepanelEnv = (
     "apply-btn": new MockElement("button", { id: "apply-btn", connected: true }),
     "clear-btn": new MockElement("button", { id: "clear-btn", connected: true }),
     "status-message": new MockElement("div", { id: "status-message", connected: true }),
+    "warning-message": new MockElement("div", { id: "warning-message", connected: true }),
     "error-message": new MockElement("div", { id: "error-message", connected: true }),
+    "storage-recovery-banner": new MockElement("section", { id: "storage-recovery-banner", connected: true }),
+    "storage-recovery-message": new MockElement("p", { id: "storage-recovery-message", connected: true }),
+    "retry-load-btn": new MockElement("button", { id: "retry-load-btn", connected: true }),
+    "reset-default-btn": new MockElement("button", { id: "reset-default-btn", connected: true }),
+    "reset-confirm-area": new MockElement("div", { id: "reset-confirm-area", connected: true }),
+    "confirm-reset-btn": new MockElement("button", { id: "confirm-reset-btn", connected: true }),
+    "cancel-reset-btn": new MockElement("button", { id: "cancel-reset-btn", connected: true }),
+    "legacy-migration-banner": new MockElement("section", { id: "legacy-migration-banner", connected: true }),
+    "legacy-migration-message": new MockElement("p", { id: "legacy-migration-message", connected: true }),
+    "migrate-legacy-btn": new MockElement("button", { id: "migrate-legacy-btn", connected: true }),
+    "export-legacy-btn": new MockElement("button", { id: "export-legacy-btn", connected: true }),
+    "dismiss-legacy-btn": new MockElement("button", { id: "dismiss-legacy-btn", connected: true }),
+    "conflict-banner": new MockElement("section", { id: "conflict-banner", connected: true }),
+    "conflict-message": new MockElement("p", { id: "conflict-message", connected: true }),
+    "reload-latest-btn": new MockElement("button", { id: "reload-latest-btn", connected: true }),
+    "overwrite-yaml-btn": new MockElement("button", { id: "overwrite-yaml-btn", connected: true }),
   };
 
   const timers = new Map();
@@ -271,13 +432,48 @@ const createSidepanelEnv = (
     supports: (_prop, value) => /^#[0-9a-fA-F]{3,6}$/.test(value) || value === "red" || value === "blue",
   };
 
-  const storageData = { ...(options.storageData || {}) };
-  const storageSets = options.storageSets || [];
-  const storageGetGate = options.storageGetGate;
-  const storageSetGate = options.storageSetGate;
+  const hub = options.sharedHub || createSharedStorageHub(options);
   const tabQueryGate = options.tabQueryGate;
   let activeTabUrl = options.tabUrl !== undefined ? options.tabUrl : "https://example.com/";
   let activeTabId = options.tabId !== undefined ? options.tabId : 101;
+  let nextDocSeq = 0;
+  const createDefaultDocId = (tabId) => {
+    nextDocSeq += 1;
+    return `doc-${tabId}-${nextDocSeq}`;
+  };
+  const makeTabRecord = (id, url, extra = {}) => {
+    const docId =
+      extra.documentId !== undefined
+        ? extra.documentId
+        : createDefaultDocId(id);
+    const rec = {
+      id,
+      url,
+      documentId: docId,
+      documentToken: extra.documentToken || `token-${docId}`,
+    };
+    if (extra.status !== undefined) {
+      rec.status = extra.status;
+    }
+    return rec;
+  };
+  // 実 Chrome と同様、chrome.tabs.Tab / tabs.onUpdated には documentId を含めない
+  const toChromeTab = (rec) => {
+    const tabObj = { id: rec.id, url: rec.url };
+    if (rec.status !== undefined) {
+      tabObj.status = rec.status;
+    }
+    return tabObj;
+  };
+  const tabsById = new Map([
+    [
+      activeTabId,
+      makeTabRecord(activeTabId, activeTabUrl, {
+        status: options.tabStatus,
+        documentId: options.tabDocumentId,
+      }),
+    ],
+  ]);
 
   const createChromeEvent = () => {
     const listeners = [];
@@ -293,35 +489,29 @@ const createSidepanelEnv = (
   const tabEvents = {
     onActivated: createChromeEvent(),
     onUpdated: createChromeEvent(),
+    onRemoved: createChromeEvent(),
+  };
+  const webNavigationEvents = {
+    onCommitted: createChromeEvent(),
   };
 
   const mockChrome = {
     storage: {
-      local: {
-        get: async (keys) => {
-          if (storageGetGate) {
-            await storageGetGate(keys);
-          }
-          const result = {};
-          for (const key of keys) {
-            if (Object.prototype.hasOwnProperty.call(storageData, key)) {
-              result[key] = storageData[key];
-            }
-          }
-          return result;
-        },
-        set: async (items) => {
-          if (options.storageSetError) {
-            throw new Error(options.storageSetError);
-          }
-          if (storageSetGate) {
-            await storageSetGate(items);
-          }
-          Object.assign(storageData, items);
-          storageSets.push(items);
-        },
-      },
+      local: hub.storageLocal,
+      onChanged: hub.onChanged,
     },
+    runtime:
+      options.useDirectStorageFallback === true
+        ? {}
+        : {
+            sendMessage: async (message) => {
+              const response = await hub.sendRuntimeMessage(message);
+              if (options.runtimeResponseGate) {
+                await options.runtimeResponseGate(message, response);
+              }
+              return response;
+            },
+          },
     tabs: {
       query: async () => {
         if (tabQueryGate) {
@@ -330,19 +520,91 @@ const createSidepanelEnv = (
         if (options.tabQueryError) {
           throw new Error(options.tabQueryError);
         }
-        return [{ id: activeTabId, url: activeTabUrl }];
+        const rec = tabsById.get(activeTabId);
+        return [rec ? toChromeTab(rec) : { id: activeTabId, url: activeTabUrl }];
       },
-      sendMessage: async (tabId, message) => {
-        sentMessages.push({ tabId, message });
-        return typeof tabResponse === "function" ? tabResponse(tabId, message) : tabResponse;
+      get: async (tabId) => {
+        if (!tabsById.has(tabId)) {
+          throw new Error(`No tab with id: ${tabId}`);
+        }
+        return toChromeTab(tabsById.get(tabId));
+      },
+      sendMessage: async (tabId, message, msgOptions) => {
+        if (typeof options.beforeTabSendMessage === "function") {
+          await options.beforeTabSendMessage(tabId, message, msgOptions);
+        }
+        if (options.enforceDocumentId === true && msgOptions && msgOptions.documentId) {
+          const rec = tabsById.get(tabId);
+          if (!rec || rec.documentId !== msgOptions.documentId) {
+            throw new Error("Could not establish connection. Receiving end does not exist.");
+          }
+        }
+        sentMessages.push(
+          msgOptions !== undefined ? { tabId, message, options: msgOptions } : { tabId, message }
+        );
+        return typeof tabResponse === "function" ? tabResponse(tabId, message, msgOptions) : tabResponse;
       },
       onActivated: tabEvents.onActivated,
       onUpdated: tabEvents.onUpdated,
+      onRemoved: tabEvents.onRemoved,
     },
     scripting: {
-      executeScript: async () => [],
+      executeScript: async (details) => {
+        if (typeof options.executeScript === "function") {
+          return await options.executeScript(details);
+        }
+        const tabId = details && details.target ? details.target.tabId : null;
+        const rec = tabsById.get(tabId);
+        if (!rec) {
+          throw new Error(`No tab with id: ${tabId}`);
+        }
+        if (
+          details &&
+          details.target &&
+          Array.isArray(details.target.documentIds) &&
+          !details.target.documentIds.includes(rec.documentId)
+        ) {
+          throw new Error(`No document with id: ${details.target.documentIds[0]}`);
+        }
+        if (details && typeof details.func === "function") {
+          return [
+            {
+              frameId: 0,
+              documentId: rec.documentId,
+              result: {
+                url: rec.url,
+                documentToken: rec.documentToken,
+              },
+            },
+          ];
+        }
+        return [{ frameId: 0, documentId: rec.documentId, result: null }];
+      },
     },
   };
+  if (options.disableWebNavigation !== true) {
+    mockChrome.webNavigation = {
+      getFrame: async (details) => {
+        if (typeof options.getFrame === "function") {
+          return await options.getFrame(details);
+        }
+        if (!details || details.frameId !== 0) {
+          return null;
+        }
+        const rec = tabsById.get(details.tabId);
+        if (!rec) {
+          return null;
+        }
+        return {
+          tabId: rec.id,
+          frameId: 0,
+          url: rec.url,
+          documentId: rec.documentId,
+        };
+      },
+      onCommitted: webNavigationEvents.onCommitted,
+    };
+  }
 
   const configSource = readTextFile("config.js");
   const configFn = new Function("window", "document", "CSS", configSource);
@@ -355,12 +617,94 @@ const createSidepanelEnv = (
   return {
     window: mockWindow,
     elements,
-    storageData,
-    storageSets,
+    hub,
+    storageData: hub.storageData,
+    storageSets: hub.storageSets,
     tabEvents,
-    setTabUrl: (url, id = activeTabId) => {
+    webNavigationEvents,
+    getTabDocumentId: (tabId = activeTabId) => {
+      const rec = tabsById.get(tabId);
+      return rec ? rec.documentId : null;
+    },
+    setTabUrl: (url, id = activeTabId, extra = {}) => {
       activeTabUrl = url;
       activeTabId = id;
+      const prev = tabsById.get(id) || {};
+      tabsById.set(
+        id,
+        makeTabRecord(id, url, {
+          status: extra.status !== undefined ? extra.status : prev.status,
+          documentId: extra.documentId !== undefined ? extra.documentId : prev.documentId,
+          documentToken: extra.documentToken,
+        })
+      );
+    },
+    navigateTab: (
+      tabId,
+      newUrl,
+      { fireEvent = true, fireWebNavigationEvent = true, status, documentId, documentToken } = {}
+    ) => {
+      const prev = tabsById.get(tabId) || {};
+      const nextDocId = documentId !== undefined ? documentId : createDefaultDocId(tabId);
+      const nextRec = makeTabRecord(tabId, newUrl, {
+        status: status !== undefined ? status : prev.status,
+        documentId: nextDocId,
+        documentToken,
+      });
+      tabsById.set(tabId, nextRec);
+      if (tabId === activeTabId) {
+        activeTabUrl = newUrl;
+      }
+      if (fireEvent) {
+        if (fireWebNavigationEvent && options.disableWebNavigation !== true) {
+          webNavigationEvents.onCommitted.fire({
+            tabId,
+            frameId: 0,
+            url: newUrl,
+            documentId: nextRec.documentId,
+          });
+        }
+        const changeInfo = { url: newUrl };
+        if (status !== undefined) {
+          changeInfo.status = status;
+        }
+        tabEvents.onUpdated.fire(tabId, changeInfo, toChromeTab(nextRec));
+      }
+    },
+    reloadTab: (
+      tabId,
+      { fireEvent = true, fireWebNavigationEvent = true, completeAfter = true, documentId, documentToken } = {}
+    ) => {
+      const prev = tabsById.get(tabId) || { id: tabId, url: activeTabUrl };
+      const nextDocId = documentId !== undefined ? documentId : createDefaultDocId(tabId);
+      const loadingRec = makeTabRecord(tabId, prev.url, {
+        status: "loading",
+        documentId: nextDocId,
+        documentToken,
+      });
+      tabsById.set(tabId, loadingRec);
+      if (fireEvent) {
+        tabEvents.onUpdated.fire(tabId, { status: "loading" }, toChromeTab(loadingRec));
+        if (fireWebNavigationEvent && options.disableWebNavigation !== true) {
+          webNavigationEvents.onCommitted.fire({
+            tabId,
+            frameId: 0,
+            url: loadingRec.url,
+            documentId: loadingRec.documentId,
+          });
+        }
+      }
+      if (completeAfter) {
+        const completeRec = makeTabRecord(tabId, prev.url, {
+          status: "complete",
+          documentId: nextDocId,
+          documentToken: loadingRec.documentToken,
+        });
+        tabsById.set(tabId, completeRec);
+        if (fireEvent) {
+          tabEvents.onUpdated.fire(tabId, { status: "complete" }, toChromeTab(completeRec));
+        }
+      }
     },
     runTimers,
     config: mockWindow.__webpageAnnotatorConfig,
@@ -368,7 +712,7 @@ const createSidepanelEnv = (
   };
 };
 
-const createContentEnv = (pageElements = []) => {
+const createContentEnv = (pageElements = [], options = {}) => {
   const body = new MockElement("body", { connected: true });
   for (const el of pageElements) {
     body.appendChild(el);
@@ -377,6 +721,7 @@ const createContentEnv = (pageElements = []) => {
   let messageListener = null;
 
   const mockWindow = {
+    location: options.href !== undefined ? { href: options.href } : undefined,
     getComputedStyle: (el) => ({ display: el._computedDisplay || "block" }),
     requestAnimationFrame: (cb) => {
       cb();
@@ -863,21 +1208,18 @@ const MULTI_PAGE_YAML = [
   '          - selector: "input"',
 ].join("\n");
 
-test("sidepanel: 未保存起動時は DEFAULT_YAML を表示し旧 yamlConfig キーを無視する", () => {
+test("sidepanel: 未保存起動時（旧キーなし）は DEFAULT_YAML を表示する", () => {
   const sentMessages = [];
   const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
     tabUrl: "https://example.com/page",
-    storageData: {
-      yamlConfig: 'rules:\n  - selector: "legacy"\n',
-      "yamlConfig:https://example.com/page": 'rules:\n  - selector: "legacy-url"\n',
-    },
+    storageData: {},
   });
   flushMicrotasks();
 
   assertEqual(
     env.elements["yaml-input"].value,
     env.config.DEFAULT_YAML,
-    "旧キーを無視して新形式 DEFAULT_YAML を初期表示するべき"
+    "新形式 DEFAULT_YAML を初期表示するべき"
   );
   assertEqual(
     env.elements["current-page-name"].textContent,
@@ -1049,10 +1391,11 @@ test("sidepanel: YAML編集は200msデバウンスで単一キーへ保存され
   env.runTimers();
   flushMicrotasks();
 
-  assertDeepEqual(
-    env.storageSets,
-    [{ annotationsYaml: "version: 2.0\npages: []" }],
-    "単一キー annotationsYaml へ保存されるべき"
+  assertEqual(env.storageSets.length, 0, "不正なYAMLは保存されないべき");
+  assertEqual(
+    env.storageData.annotationsYaml,
+    MULTI_PAGE_YAML,
+    "不正なYAMLで既存の有効設定が上書きされないべき"
   );
   assertEqual(env.elements["current-page-name"].textContent, "YAMLエラー", "エラー時のページ表示");
   assertEqual(env.elements["current-ruleset-name"].textContent, "—", "エラー時のルール表示");
@@ -1076,8 +1419,17 @@ test("sidepanel: YAML編集は200msデバウンスで単一キーへ保存され
   ].join("\n");
   env.elements["yaml-input"].value = updatedYaml;
   env.elements["yaml-input"].dispatchEvent("input");
+  assertEqual(env.storageSets.length, 0, "200ms経過前は保存しないべき");
   env.runTimers();
   flushMicrotasks();
+
+  assertEqual(env.storageSets.length, 1, "有効なYAMLは1回保存されるべき");
+  assertEqual(
+    env.storageSets[0].annotationsYaml,
+    updatedYaml,
+    "単一キー annotationsYaml へ保存されるべき"
+  );
+  assertEqual(env.storageSets[0].yamlRevision, 1, "yamlRevision が 1 にインクリメントされるべき");
 
   assertEqual(env.elements["current-page-name"].textContent, "更新後area", "正常化後にページ名更新");
   assertEqual(env.elements["current-ruleset-name"].textContent, "結果説明", "正常化後にルール名更新");
@@ -1127,9 +1479,14 @@ test("sidepanel: ドロップダウン変更で選択保存と即座の描画適
     "ハッシュ除外URLキーで直前選択が保存されるべき"
   );
   assertEqual(
-    env.elements["error-message"].className.includes("visible"),
+    env.elements["warning-message"].className.includes("visible"),
     false,
     "別ルールセットの警告は表示されないべき"
+  );
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    false,
+    "エラー領域にも警告が混入しないべき"
   );
 
   // 警告ありセットへ切り替え
@@ -1139,9 +1496,14 @@ test("sidepanel: ドロップダウン変更で選択保存と即座の描画適
 
   assertEqual(sentMessages.length, 2, "再切替で描画送信されるべき");
   assertEqual(
-    env.elements["error-message"].className.includes("warning"),
+    env.elements["warning-message"].className.includes("warning"),
     true,
-    "選択したルールセット固有の警告が表示されるべき"
+    "選択したルールセット固有の警告が専用の警告領域に表示されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    false,
+    "警告表示時にエラー領域は汚染されないべき"
   );
 });
 
@@ -1206,6 +1568,7 @@ test("sidepanel: 適用中にタブを切り替えても操作開始時のタブ
   flushMicrotasks();
 
   shouldBlock = true;
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
   env.elements["apply-btn"].dispatchEvent("click");
   flushMicrotasks();
 
@@ -1267,6 +1630,5481 @@ test("sidepanel: クリアボタン押下で CLEAR_ANNOTATIONS を送信する",
     "オーバーレイをクリアしました。",
     "クリア完了メッセージが表示されるべき"
   );
+});
+
+test("config: color の非文字列（配列・数値・真偽値・オブジェクト）は暗黙変換せず警告＋デフォルト色にする", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "型検証ページ"',
+      '    url_pattern: ".*"',
+      "    rulesets:",
+      '      - name: "色チェック"',
+      "        rules:",
+      '          - selector: "a"',
+      '            color: ["red"]',
+      '          - selector: "button"',
+      "            color: 123456",
+      '          - selector: "input"',
+      "            color: true",
+      '          - selector: "span"',
+      "            color: { value: red }",
+      '          - selector: "div"',
+      '            color: "  red  "',
+    ].join("\n")
+  );
+  const rs = parsed.pages[0].rulesets[0];
+  assertEqual(rs.rules[0].color, "#FF3B30", "配列 ['red'] は 'red' に暗黙変換されずデフォルト色になるべき");
+  assertEqual(rs.rules[1].color, "#FF3B30", "数値はデフォルト色になるべき");
+  assertEqual(rs.rules[2].color, "#FF3B30", "真偽値はデフォルト色になるべき");
+  assertEqual(rs.rules[3].color, "#FF3B30", "オブジェクトはデフォルト色になるべき");
+  assertEqual(rs.rules[4].color, "red", "有効な文字列はトリムして受理されるべき");
+  assertEqual(rs.warnings.length, 4, "非文字列 color 4件に対して警告が記録されるべき");
+});
+
+test("config: padding の非数値（真偽値・数値文字列・空文字・配列・オブジェクト）は暗黙変換せず警告＋デフォルト値にする", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "型検証ページ"',
+      '    url_pattern: ".*"',
+      "    rulesets:",
+      '      - name: "余白チェック"',
+      "        rules:",
+      '          - selector: "a"',
+      "            padding: true",
+      '          - selector: "button"',
+      "            padding: false",
+      '          - selector: "input"',
+      '            padding: "4"',
+      '          - selector: "span"',
+      '            padding: ""',
+      '          - selector: "p"',
+      "            padding: [4]",
+      '          - selector: "h1"',
+      "            padding: {}",
+      '          - selector: "div"',
+      "            padding: 6",
+    ].join("\n")
+  );
+  const rs = parsed.pages[0].rulesets[0];
+  assertEqual(rs.rules[0].padding, 0, "true は 1 に変換されずデフォルト 0 になるべき");
+  assertEqual(rs.rules[1].padding, 0, "false はデフォルト 0 になるべき");
+  assertEqual(rs.rules[2].padding, 0, '文字列 "4" はデフォルト 0 になるべき');
+  assertEqual(rs.rules[3].padding, 0, '空文字列 "" はデフォルト 0 になるべき');
+  assertEqual(rs.rules[4].padding, 0, "配列 [4] はデフォルト 0 になるべき");
+  assertEqual(rs.rules[5].padding, 0, "オブジェクト {} はデフォルト 0 になるべき");
+  assertEqual(rs.rules[6].padding, 6, "有効な数値 6 はそのまま受理されるべき");
+  assertEqual(rs.warnings.length, 6, "非数値 padding 6件に対して警告が記録されるべき");
+});
+
+test("config: 不正 selector や空 selector でも prefix / suffix / text の型エラーがスキップされず検出される", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        makeSinglePageYaml({
+          rulesLines: [
+            '          - selector: "[invalid"',
+            "            text: 123",
+            '          - selector: "a"',
+          ],
+        })
+      ),
+    "ルール #1: 'text' は文字列で指定してください。",
+    "不正 selector と同時に存在する text 型違反はエラーになるべき"
+  );
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        makeSinglePageYaml({
+          rulesLines: [
+            '          - selector: ""',
+            "            prefix: true",
+            '          - selector: "a"',
+          ],
+        })
+      ),
+    "ルール #1: 'prefix' は文字列で指定してください。",
+    "空 selector と同時に存在する prefix 型違反はエラーになるべき"
+  );
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        makeSinglePageYaml({
+          rulesLines: [
+            "          - suffix: []",
+            '          - selector: "a"',
+          ],
+        })
+      ),
+    "ルール #1: 'suffix' は文字列で指定してください。",
+    "selector 未指定と同時に存在する suffix 型違反はエラーになるべき"
+  );
+});
+
+test("config: migrateLegacyConfigs が旧 yamlConfig と yamlConfig:* を新形式YAMLへ変換し無効エントリは警告スキップする", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const legacyEntries = config.extractLegacyEntries({
+    yamlConfig: [
+      "startNumber: 3",
+      'numberingMode: "perRule"',
+      "rounded: true",
+      "rules:",
+      '  - selector: "a"',
+      '    color: "#FF3B30"',
+      "    padding: 2",
+    ].join("\n"),
+    "yamlConfig:https://example.com/area": [
+      "rules:",
+      '  - selector: "button"',
+      '    color: "#007AFF"',
+      '    prefix: "P-"',
+      '    text: "固定"',
+    ].join("\n"),
+    "yamlConfig:https://broken.example.com/bad": "rules: not-an-array",
+  });
+
+  assertEqual(legacyEntries.length, 3, "旧設定キー3件が抽出されるべき");
+  assertEqual(legacyEntries[2].url, null, "共通 yamlConfig キーは末尾に配置されるべき");
+
+  const migrated = config.migrateLegacyConfigs(legacyEntries);
+  assertEqual(migrated.migratedCount, 2, "有効な2件が移行されるべき");
+  assertEqual(migrated.failedEntries.length, 1, "破損1件が失敗リストに記録されるべき");
+  assertEqual(migrated.warnings.length >= 1, true, "スキップ警告が記録されるべき");
+
+  const parsed = config.parseAndValidateConfig(migrated.yamlText);
+  assertEqual(parsed.pages.length, 2, "新形式に2ページが生成されるべき");
+
+  const matchedSpecific = config.findMatchingPage(parsed.pages, "https://example.com/area?page=2#top");
+  assertEqual(
+    matchedSpecific && matchedSpecific.name,
+    "移行: https://example.com/area",
+    "URL固有ページがクエリ・ハッシュ付きURLにも先頭優先で一致するべき"
+  );
+  assertEqual(matchedSpecific.rulesets[0].rules[0].text, "固定", "text が引き継がれるべき");
+
+  const matchedCommon = config.findMatchingPage(parsed.pages, "https://other.example.com/");
+  assertEqual(
+    matchedCommon && matchedCommon.name,
+    "移行された共通設定",
+    "他URLは末尾の共通設定ページに一致するべき"
+  );
+  assertEqual(matchedCommon.startNumber, 3, "startNumber が引き継がれるべき");
+  assertEqual(matchedCommon.numberingMode, "perRule", "numberingMode が引き継がれるべき");
+  assertEqual(matchedCommon.rounded, true, "rounded が引き継がれるべき");
+});
+
+test("sidepanel: Storage読込失敗時は操作をすべて無効化しDEFAULT_YAMLで上書きしない", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageGetError: "IndexedDB unavailable",
+  });
+  flushMicrotasks();
+
+  assertEqual(env.elements["yaml-input"].disabled, true, "読込失敗時はエディタを無効化するべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "読込失敗時は描画適用ボタンを無効化するべき");
+  assertEqual(env.elements["clear-btn"].disabled, true, "読込失敗時はクリアボタンを無効化するべき");
+  assertEqual(env.elements["ruleset-select"].disabled, true, "読込失敗時はルールセット選択を無効化するべき");
+  assertEqual(env.elements["yaml-input"].value, "", "読込失敗時にDEFAULT_YAMLをエディタへ流し込まないべき");
+  assertEqual(
+    env.elements["storage-recovery-banner"].className.includes("visible"),
+    true,
+    "復旧バナーが表示されるべき"
+  );
+
+  // ショートカットやクリックを強制発火しても既存設定を上書きしない
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    ctrlKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(env.storageSets.length, 0, "読込失敗中はストレージ書き込みを一切行わないべき");
+  assertEqual(env.storageData.annotationsYaml, MULTI_PAGE_YAML, "既存設定が保護されるべき");
+  assertEqual(sentMessages.length, 0, "読込失敗中は描画送信しないべき");
+});
+
+test("sidepanel: Storage読込失敗後に再読み込みで復旧できる", () => {
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageGetError: "temporary read failure",
+  });
+  flushMicrotasks();
+  assertEqual(env.elements["apply-btn"].disabled, true, "最初は操作無効であるべき");
+
+  // ストレージ障害が解消し、再読み込みをクリック
+  env.hub.setStorageGetError(null);
+  env.elements["retry-load-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.elements["apply-btn"].disabled, false, "再読み込み成功後は操作可能になるべき");
+  assertEqual(env.elements["yaml-input"].disabled, false, "エディタも有効化されるべき");
+  assertEqual(env.elements["yaml-input"].value, MULTI_PAGE_YAML, "既存設定が正しく復元されるべき");
+  assertEqual(
+    env.elements["storage-recovery-banner"].className.includes("visible"),
+    false,
+    "復旧バナーが非表示になるべき"
+  );
+});
+
+test("sidepanel: Storage読込失敗後に確認UI経由でのみ既定値初期化できる（キャンセル・確認両方）", () => {
+  let storageCorrupted = true;
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageGetError: () => (storageCorrupted ? "corrupted storage" : null),
+    storageSetGate: async () => {
+      storageCorrupted = false;
+    },
+  });
+  flushMicrotasks();
+
+  // 既定値で初期化ボタン -> 確認エリア表示のみ（まだ書き込まない）
+  env.elements["reset-default-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  assertEqual(
+    env.elements["reset-confirm-area"].className.includes("visible"),
+    true,
+    "初期化確認エリアが表示されるべき"
+  );
+  assertEqual(env.storageSets.length, 0, "確認前はまだ書き込まないべき");
+
+  // キャンセル
+  env.elements["cancel-reset-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  assertEqual(
+    env.elements["reset-confirm-area"].className.includes("visible"),
+    false,
+    "キャンセルで確認エリアが閉じるべき"
+  );
+  assertEqual(env.elements["apply-btn"].disabled, true, "キャンセル後も保護状態が継続するべき");
+
+  // 再度押して明示的に確定
+  env.elements["reset-default-btn"].dispatchEvent("click");
+  env.elements["confirm-reset-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.elements["apply-btn"].disabled, false, "確定後は操作可能になるべき");
+  assertEqual(env.elements["yaml-input"].value, env.config.DEFAULT_YAML, "DEFAULT_YAML で初期化されるべき");
+  assertEqual(env.storageData.annotationsYaml, env.config.DEFAULT_YAML, "ストレージへ保存されるべき");
+  assertEqual(
+    env.elements["storage-recovery-banner"].className.includes("visible"),
+    false,
+    "復旧バナーが閉じるべき"
+  );
+});
+
+test("sidepanel: Apply時にYAML保存が失敗したら描画適用を中断しエラー表示する", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 10,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetError: "QUOTA_BYTES quota exceeded",
+  });
+  flushMicrotasks();
+
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "保存失敗時は描画メッセージを送信しないべき");
+  assertEqual(
+    env.elements["status-message"].className.includes("visible"),
+    false,
+    "成功ステータスは表示されないべき"
+  );
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    true,
+    "保存エラーが表示されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("保存できませんでした"),
+    true,
+    "保存失敗メッセージが表示されるべき"
+  );
+});
+
+test("sidepanel: ルールセット切替時に保存が失敗したら描画適用を中断しUI選択を元に戻す", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 10,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  assertEqual(env.elements["ruleset-select"].value, "画面構成説明", "初期選択は先頭ルールセット");
+
+  env.hub.setStorageSetError("DISK_FULL");
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "選択保存失敗時は描画適用を中断するべき");
+  assertEqual(
+    env.elements["ruleset-select"].value,
+    "画面構成説明",
+    "保存失敗時は選択UIが元のルールセットへ戻るべき"
+  );
+  assertEqual(
+    env.elements["current-ruleset-name"].textContent,
+    "画面構成説明",
+    "選択中ルール表示も元のまま維持されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("保存できませんでした"),
+    true,
+    "選択保存失敗エラーが表示されるべき"
+  );
+});
+
+test("sidepanel: デバウンス自動保存が失敗しても直後の有効YAMLパースで保存エラー表示が消えない", () => {
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetError: "QUOTA_EXCEEDED",
+  });
+  flushMicrotasks();
+
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    true,
+    "自動保存失敗エラーが表示されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("保存できませんでした"),
+    true,
+    "保存失敗エラーが消えずに維持されるべき"
+  );
+});
+
+test("sidepanel: Apply時にcurrentTabUrlが古いままでもtargetUrlへUI同期し適用対象と一致させる", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+  assertEqual(env.elements["current-page-name"].textContent, "area定義一覧ページ", "初期表示は area");
+
+  // イベント発火なしで同一タブのURLが変わった状態を模擬
+  env.setTabUrl("http://localhost/settings", 1);
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "描画が1回送信されるべき");
+  assertEqual(sentMessages[0].tabId, 1, "操作開始時のタブへ送信されるべき");
+  assertEqual(sentMessages[0].message.rules[0].selector, "input", "設定ページのルールが送信されるべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "選択UIも適用した targetUrl のページへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["current-ruleset-name"].textContent,
+    "設定項目",
+    "選択UIのルールセット名も適用対象と一致するべき"
+  );
+});
+
+test("sidepanel: ルールセット切替時にアクティブタブが別ページへ変わっていたら誤適用せずUIを最新タブへ同期する", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  // areaページのドロップダウンで「操作手順説明」を選んだが、実際のアクティブタブは既に settings ページ
+  env.setTabUrl("http://localhost/settings", 2);
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "別ページの先頭ルールセットを誤適用しないべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "UIは最新アクティブタブのページへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].className.includes("visible"),
+    true,
+    "不一致エラーが表示されるべき"
+  );
+});
+
+test("multi-window: 複数ウィンドウで別URLのルールセットを変更しても差分マージで互いの選択を消さない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      selectedRulesets: {},
+    },
+  });
+
+  const sentA = [];
+  const sentB = [];
+  const panelA = createSidepanelEnv(jsyaml, sentA, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, sentB, undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/settings",
+  });
+  flushMicrotasks();
+
+  // ウィンドウAが /area のルールセットを選択
+  panelA.elements["ruleset-select"].value = "操作手順説明";
+  panelA.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // ウィンドウBが /settings のルールセットを選択
+  panelB.elements["ruleset-select"].value = "設定項目";
+  panelB.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertDeepEqual(
+    sharedHub.storageData.selectedRulesets,
+    {
+      "http://localhost/area": "操作手順説明",
+      "http://localhost/settings": "設定項目",
+    },
+    "両ウィンドウの別URL選択が両方保持されるべき"
+  );
+});
+
+test("multi-window: 他ウィンドウがYAMLを更新すると未編集ウィンドウへonChangedで自動同期される", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  const updatedYaml = MULTI_PAGE_YAML.replace("area定義一覧ページ", "更新後area一覧");
+  panelA.elements["yaml-input"].value = updatedYaml;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.elements["yaml-input"].value, updatedYaml, "未編集のウィンドウBへ自動同期されるべき");
+  assertEqual(
+    panelB.elements["current-page-name"].textContent,
+    "更新後area一覧",
+    "ウィンドウBのUIも更新されるべき"
+  );
+  assertEqual(
+    panelB.elements["conflict-banner"].className.includes("visible"),
+    false,
+    "未編集ウィンドウでは競合バナーを出さないべき"
+  );
+});
+
+test("multi-window: 複数ウィンドウでYAML同時編集するとリビジョン競合で上書きを中断し最新読込または強制上書きで解決できる", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+    },
+  });
+
+  const sentB = [];
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, sentB, undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // ウィンドウBがローカル編集中（まだデバウンス前）
+  const yamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの編集ルール");
+  panelB.elements["yaml-input"].value = yamlFromB;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+
+  // ウィンドウAが先に保存
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの保存ルール");
+  panelA.elements["yaml-input"].value = yamlFromA;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "ウィンドウAの更新が保存されるべき");
+  assertEqual(
+    panelB.elements["conflict-banner"].className.includes("visible"),
+    true,
+    "編集中のウィンドウBに競合バナーが表示されるべき"
+  );
+  assertEqual(panelB.elements["yaml-input"].value, yamlFromB, "ウィンドウBの編集中内容は消されないべき");
+
+  // 競合未解決のままウィンドウBで Apply しても A の設定を上書きしない
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "競合中は上書きされないべき");
+  assertEqual(sentB.length, 0, "競合中は適用も中断されるべき");
+
+  // 強制上書きを選択すると保存でき、競合が解消される
+  panelB.elements["overwrite-yaml-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromB, "強制上書きでBの内容が保存されるべき");
+  assertEqual(
+    panelB.elements["conflict-banner"].className.includes("visible"),
+    false,
+    "上書き後は競合バナーが閉じるべき"
+  );
+
+  // さらに別競合を起こして「最新設定を読み込む」で解決できることを確認
+  const yamlFromB2 = yamlFromB.replace("Bの編集ルール", "Bの再編集");
+  panelB.elements["yaml-input"].value = yamlFromB2;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+
+  const yamlFromA2 = yamlFromA.replace("Aの保存ルール", "Aの最新保存");
+  panelA.elements["yaml-input"].value = yamlFromA2;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.elements["conflict-banner"].className.includes("visible"), true, "再度競合検知");
+  panelB.elements["reload-latest-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.elements["yaml-input"].value, yamlFromA2, "最新設定を読み込めるべき");
+  assertEqual(panelB.elements["conflict-banner"].className.includes("visible"), false, "競合解消されるべき");
+});
+
+test("sidepanel: Ctrl+Enter / Cmd+Enter 連打がBusy制御を迂回せずApplyが重複実行されない", () => {
+  let releaseFirstSave = () => {};
+  let saveCalls = 0;
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetGate: async () => {
+      saveCalls += 1;
+      if (saveCalls === 1) {
+        await new Promise((resolve) => {
+          releaseFirstSave = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // Ctrl+Enter と Cmd+Enter とボタンクリックを連打（変更ありYAMLで保存ゲートを発火）
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    ctrlKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    metaKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    ctrlKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  env.elements["clear-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(env.sidepanel.getStateSnapshot().isBusy, true, "1回目のApply実行中はBusyであるべき");
+
+  releaseFirstSave();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(saveCalls, 1, "保存は1回しか実行されないべき");
+  assertEqual(sentMessages.length, 1, "描画メッセージも1回しか送信されないべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isBusy, false, "完了後にBusyが解除されるべき");
+});
+
+test("sidepanel: 旧 yamlConfig* 存在かつ新形式未保存時は移行確認バナーを表示し未確認での上書きを防止する", () => {
+  const sentMessages = [];
+  const legacyUrlYaml = 'rules:\n  - selector: "button"\n    color: "#007AFF"\n';
+  const legacyDefaultYaml = 'rules:\n  - selector: "a"\n    color: "#FF3B30"\n';
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "https://example.com/page",
+    storageData: {
+      yamlConfig: legacyDefaultYaml,
+      "yamlConfig:https://example.com/page": legacyUrlYaml,
+    },
+  });
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["legacy-migration-banner"].className.includes("visible"),
+    true,
+    "旧設定検出時は移行確認バナーが表示されるべき"
+  );
+  assertEqual(env.elements["yaml-input"].disabled, true, "移行確認前はエディタが無効化されるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "移行確認前はApplyが無効化されるべき");
+  assertEqual(env.storageSets.length, 0, "起動時に自動で既定値を書き込まないべき");
+
+  // 1) エクスポートを実行
+  env.elements["export-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  const exportedJson = env.sidepanel.getLastExportedLegacyJson();
+  assertEqual(typeof exportedJson, "string", "エクスポートJSONが生成されるべき");
+  const parsedExport = JSON.parse(exportedJson);
+  assertEqual(parsedExport.entries.length, 2, "旧設定2件がすべてエクスポートに含まれるべき");
+
+  // 2) 自動移行を実行
+  env.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["legacy-migration-banner"].className.includes("visible"),
+    false,
+    "移行完了後はバナーが閉じるべき"
+  );
+  assertEqual(env.elements["yaml-input"].disabled, false, "移行完了後はエディタが有効化されるべき");
+  assertEqual(env.elements["apply-btn"].disabled, false, "移行完了後はApplyが有効化されるべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "移行: https://example.com/page",
+    "移行されたURL固有ページが現在のタブに一致するべき"
+  );
+  assertEqual(env.storageData.legacyMigrationHandled, true, "移行済みフラグが記録されるべき");
+  assertEqual(
+    env.storageData["yamlConfig:https://example.com/page"],
+    legacyUrlYaml,
+    "安全のため元の旧キーは削除せず保持されるべき"
+  );
+});
+
+test("sidepanel: 明示的に移行をスキップした場合のみ既定値で開始し旧設定キーは保持する", () => {
+  const legacyYaml = 'rules:\n  - selector: "a"\n';
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabUrl: "https://example.com/page",
+    storageData: {
+      yamlConfig: legacyYaml,
+    },
+  });
+  flushMicrotasks();
+
+  assertEqual(env.elements["legacy-migration-banner"].className.includes("visible"), true, "バナー表示");
+  env.elements["dismiss-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["legacy-migration-banner"].className.includes("visible"),
+    false,
+    "スキップ後はバナーが閉じるべき"
+  );
+  assertEqual(env.elements["yaml-input"].value, env.config.DEFAULT_YAML, "既定値で開始されるべき");
+  assertEqual(env.elements["apply-btn"].disabled, false, "操作が有効化されるべき");
+  assertEqual(env.storageData.legacyMigrationHandled, true, "処理済みフラグが保存されるべき");
+  assertEqual(env.storageData.yamlConfig, legacyYaml, "旧設定キー自体は削除されず保持されるべき");
+});
+
+test("multi-window: onChanged到達前の同時送信レースでもbackgroundのリビジョン検証が古いスナップショットの上書きを拒否する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const yamlA = MULTI_PAGE_YAML.replace("画面構成説明", "A先着");
+  const yamlB = MULTI_PAGE_YAML.replace("画面構成説明", "B後着");
+
+  let resA = null;
+  let resB = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: yamlA,
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+      mutationId: "mut-A-1",
+    })
+    .then((r) => {
+      resA = r;
+    });
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: yamlB,
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+      mutationId: "mut-B-1",
+    })
+    .then((r) => {
+      resB = r;
+    });
+
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(resA && resA.ok, true, "先着Aは成功するべき");
+  assertEqual(resA.state.yamlRevision, 2, "リビジョンが2になるべき");
+  assertEqual(resB && resB.ok, false, "古いリビジョン1の後着Bは拒否されるべき");
+  assertEqual(resB.code, "REVISION_CONFLICT", "REVISION_CONFLICTコードが返るべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlA, "先着AのYAMLが保護されるべき");
+});
+
+test("sidepanel: Apply処理中に同一タブIDが別URLへ遷移したらルール適用をキャンセルしUIを最新タブへ同期する", () => {
+  let releaseSave = () => {};
+  let blockSave = false;
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetGate: async () => {
+      if (blockSave) {
+        blockSave = false;
+        await new Promise((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  blockSave = true;
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  // 保存中に同一タブID (1) が /area -> /settings へ画面遷移
+  env.navigateTab(1, "http://localhost/settings");
+  flushMicrotasks();
+
+  releaseSave();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "同一タブ遷移後は旧URLのルールを送信せずキャンセルするべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "UIは遷移後のURLのページへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("遷移したため"),
+    true,
+    "画面遷移によるキャンセルエラーが表示されるべき"
+  );
+});
+
+test("sidepanel: ルールセット切替中に同一タブIDが別URLへ遷移したら保存・適用をキャンセルしUIを最新タブへ同期する", () => {
+  let releaseSave = () => {};
+  let blockSave = false;
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetGate: async () => {
+      if (blockSave) {
+        blockSave = false;
+        await new Promise((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // 未フラッシュYAML編集の直後にドロップダウン切替し、フラッシュ保存中に同一タブが遷移
+  blockSave = true;
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  env.navigateTab(1, "http://localhost/settings");
+  flushMicrotasks();
+
+  releaseSave();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "同一タブ遷移後は適用をキャンセルするべき");
+  assertEqual(
+    env.storageData.selectedRulesets && env.storageData.selectedRulesets["http://localhost/area"],
+    undefined,
+    "遷移後のキャンセル時は旧URLへの選択保存も中断するべき"
+  );
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "UIは遷移後ページへ同期されるべき"
+  );
+});
+
+test("content: APPLY_ANNOTATIONS の expectedUrl と window.location.href が不一致なら描画せず URL_CHANGED を返す", () => {
+  const elements = [new MockElement("a", { id: "a1", selectors: ["a"] })];
+  const contentEnv = createContentEnv(elements, { href: "http://localhost/settings" });
+  const res = contentEnv.dispatchMessage({
+    type: "APPLY_ANNOTATIONS",
+    expectedUrl: "http://localhost/area",
+    rules: [{ selector: "a", color: "#FF3B30", padding: 0 }],
+    startNumber: 1,
+    numberingMode: "global",
+    rounded: false,
+  });
+
+  assertEqual(res.ok, false, "URL不一致時は ok: false であるべき");
+  assertEqual(res.code, "URL_CHANGED", "code は URL_CHANGED であるべき");
+  assertEqual(
+    contentEnv.document.getElementById("__webpage-annotator-overlay-root"),
+    null,
+    "オーバーレイは描画されないべき"
+  );
+});
+
+test("multi-window: 移行スキップは既定YAMLと処理済み状態を同一トランザクションで保存し別パネルも空文字にならず既定YAMLへ同期される", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "https://example.com/a",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "https://example.com/b",
+  });
+  flushMicrotasks();
+
+  assertEqual(panelA.elements["legacy-migration-banner"].className.includes("visible"), true, "Aにバナー表示");
+  assertEqual(panelB.elements["legacy-migration-banner"].className.includes("visible"), true, "Bにバナー表示");
+
+  // パネルAで「移行せず既定値で開始」を押す
+  panelA.elements["dismiss-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, 1, "既定YAMLと処理済みフラグは単一トランザクション（1回のset）で保存されるべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, panelA.config.DEFAULT_YAML, "既定YAMLがストレージに保存されるべき");
+  assertEqual(sharedHub.storageData.legacyMigrationHandled, true, "処理済みフラグが保存されるべき");
+
+  // パネルBも自動的に移行待ち解除＋既定YAMLへ同期される（空文字のままにならない）
+  assertEqual(panelB.elements["legacy-migration-banner"].className.includes("visible"), false, "Bのバナーも閉じるべき");
+  assertEqual(panelB.elements["yaml-input"].disabled, false, "Bのエディタが有効化されるべき");
+  assertEqual(
+    panelB.elements["yaml-input"].value,
+    panelB.config.DEFAULT_YAML,
+    "Bのエディタが空文字にならず既定YAMLへ同期されるべき"
+  );
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().knownYamlRevision,
+    sharedHub.storageData.yamlRevision,
+    "Bのリビジョンも最新へ同期されるべき"
+  );
+});
+
+test("multi-window: 読込失敗後のリセット復旧で新しい世代IDが発行され、既存パネルの高リビジョンによるCAS上書きや不整合が起きない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 5,
+      storageGeneration: "initial",
+    },
+  });
+
+  // パネルAは rev=5, gen="initial" で正常起動し編集中
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 5, "Aはrev=5を保持");
+
+  const staleEditFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの旧世代編集");
+  panelA.elements["yaml-input"].value = staleEditFromA;
+  panelA.elements["yaml-input"].dispatchEvent("input");
+
+  // パネルBは一時的な読込障害でエラー状態に入る
+  sharedHub.setStorageGetError("disk read failure");
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+  assertEqual(panelB.sidepanel.getStateSnapshot().storageState, "error", "Bは読込エラー状態");
+
+  // 読込が依然失敗する状況でも、Bが明示的リセットを実行 -> 新世代ID + rev=1 が発行される
+  panelB.elements["reset-default-btn"].dispatchEvent("click");
+  panelB.elements["confirm-reset-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  const newGen = sharedHub.storageData.storageGeneration;
+  assertEqual(newGen !== "initial", true, "リセット後は新しい永続世代IDが発行されるべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 1, "新世代のリビジョンは1から開始されるべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, panelB.config.DEFAULT_YAML, "Bの初期化内容が保存されるべき");
+
+  // パネルAは rev=5 > 1 であっても世代IDの変化を検知して競合状態に入るべき
+  assertEqual(
+    panelA.elements["conflict-banner"].className.includes("visible"),
+    true,
+    "rev番号が5->1へ変わっても世代ID変化によりAが競合を検知するべき"
+  );
+
+  // ストレージ読込障害が解消された後、Aの旧世代トークンで直接更新してもCASで拒否されるべき
+  sharedHub.setStorageGetError(null);
+  let staleRes = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: staleEditFromA,
+      expectedGeneration: "initial",
+      expectedRevision: 5,
+      mutationId: "mut-stale-A",
+    })
+    .then((r) => {
+      staleRes = r;
+    });
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(staleRes && staleRes.ok, false, "旧世代からの更新は拒否されるべき");
+  assertEqual(staleRes.code, "REVISION_CONFLICT", "REVISION_CONFLICTが返るべき");
+  assertEqual(
+    sharedHub.storageData.annotationsYaml,
+    panelB.config.DEFAULT_YAML,
+    "Bが初期化した新世代データが旧世代Aに上書きされないべき"
+  );
+});
+
+test("background: STORAGE_UPDATE_YAML は expectedGeneration/expectedRevision 省略や force フラグを拒否し強制上書きは STORAGE_FORCE_OVERWRITE_YAML のみ許可する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 3,
+      storageGeneration: "gen-1",
+    },
+  });
+
+  const newYaml = MULTI_PAGE_YAML.replace("画面構成説明", "不正上書き");
+  let resMissing = null;
+  let resForceFlag = null;
+  let resForceMsg = null;
+
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: newYaml,
+    })
+    .then((r) => {
+      resMissing = r;
+    });
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: newYaml,
+      force: true,
+    })
+    .then((r) => {
+      resForceFlag = r;
+    });
+
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(resMissing && resMissing.ok, false, "CAS条件省略は拒否されるべき");
+  assertEqual(resMissing.code, "INVALID_ARGUMENT", "INVALID_ARGUMENTを返すべき");
+  assertEqual(resForceFlag && resForceFlag.ok, false, "通常メッセージのforceフラグは拒否されるべき");
+  assertEqual(resForceFlag.code, "INVALID_ARGUMENT", "forceフラグだけでは通らないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, MULTI_PAGE_YAML, "設定が上書きされないべき");
+
+  // 専用メッセージ STORAGE_FORCE_OVERWRITE_YAML なら上書き可能
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_FORCE_OVERWRITE_YAML",
+      yaml: newYaml,
+      mutationId: "mut-force-1",
+    })
+    .then((r) => {
+      resForceMsg = r;
+    });
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(resForceMsg && resForceMsg.ok, true, "専用メッセージは成功するべき");
+  assertEqual(resForceMsg.state.yamlRevision, 4, "リビジョンが4に進むべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, newYaml, "専用メッセージで上書きされるべき");
+});
+
+test("multi-window: 同一内容でのApplyは冪等化されてリビジョンが上がらず、別ウィンドウの編集と不要な競合を起こさない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 2,
+      storageGeneration: "gen-keep",
+    },
+  });
+
+  const sentA = [];
+  const panelA = createSidepanelEnv(jsyaml, sentA, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // ウィンドウBがYAMLを編集中（まだ保存前）
+  const editFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの編集中ルール");
+  panelB.elements["yaml-input"].value = editFromB;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+
+  // ウィンドウAがYAMLを変更せずにApplyを実行 -> 冪等化され書き込み・リビジョン増加なし
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA.length, 1, "Aの描画適用自体は正常に実行されるべき");
+  assertEqual(sharedHub.storageSets.length, 0, "同一内容のためストレージ書き込みは発生しないべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "yamlRevisionは2のまま増えないべき");
+  assertEqual(
+    panelB.elements["conflict-banner"].className.includes("visible"),
+    false,
+    "Bに不要な競合バナーが出ないべき"
+  );
+
+  // その後Bがデバウンス保存しても競合せず正常保存できる
+  panelB.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.annotationsYaml, editFromB, "Bの編集が競合なく保存されるべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "Bの保存で初めてリビジョンが3になるべき");
+});
+
+test("multi-window: リクエスト単位のmutationIdにより自身の保存反映中に続けて編集しても誤って競合判定されない", () => {
+  let releaseFirstSet = () => {};
+  let blockFirstSet = true;
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+    storageSetGate: async () => {
+      if (blockFirstSet) {
+        blockFirstSet = false;
+        await new Promise((resolve) => {
+          releaseFirstSet = resolve;
+        });
+      }
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // 1回目の編集を保存開始（set の中で待機）
+  const edit1 = MULTI_PAGE_YAML.replace("画面構成説明", "編集1");
+  panelA.elements["yaml-input"].value = edit1;
+  panelA.elements["yaml-input"].dispatchEvent("input");
+  panelA.runTimers();
+  flushMicrotasks();
+
+  // 1回目の保存完了前にユーザーがエディタへ続けて2回目の編集を入力
+  const edit2 = MULTI_PAGE_YAML.replace("画面構成説明", "編集2");
+  panelA.elements["yaml-input"].value = edit2;
+  panelA.elements["yaml-input"].dispatchEvent("input");
+
+  // 1回目の保存が完了し onChanged が発火
+  releaseFirstSet();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    panelA.elements["conflict-banner"].className.includes("visible"),
+    false,
+    "自身のmutationIdによるonChangedを外部競合と誤認しないべき"
+  );
+  assertEqual(
+    panelA.elements["yaml-input"].value,
+    edit2,
+    "編集中の2回目の内容が1回目の反映で巻き戻されないべき"
+  );
+
+  // 続けて2回目のデバウンス保存も正常に完了できる
+  panelA.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sharedHub.storageData.annotationsYaml, edit2, "2回目の編集が正常に保存されるべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "リビジョンが3へ進むべき");
+});
+
+test("multi-window: 旧設定の自動移行もCAS検証が働き、他パネルが先行移行済みの場合は強制上書きしない", () => {
+  let releaseFirstSet = () => {};
+  let blockFirstSet = false;
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+    storageSetGate: async () => {
+      if (blockFirstSet) {
+        blockFirstSet = false;
+        await new Promise((resolve) => {
+          releaseFirstSet = resolve;
+        });
+      }
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "https://example.com/",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "https://example.com/",
+  });
+  flushMicrotasks();
+
+  // パネルAが先に移行を完了し、さらに独自編集を保存する
+  panelA.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  const customYamlAfterMigration = panelA.elements["yaml-input"].value.replace(
+    "移行されたルールセット",
+    "移行後に編集したルール"
+  );
+  panelA.elements["yaml-input"].value = customYamlAfterMigration;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // すでにパネルBはonChangedで最新化されているが、仮に古いCASトークン(rev=0)で移行リクエストが飛んでも拒否される
+  let staleMigrateRes = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: MULTI_PAGE_YAML,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+      markLegacyHandled: true,
+      mutationId: "mut-stale-migrate",
+    })
+    .then((r) => {
+      staleMigrateRes = r;
+    });
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(staleMigrateRes && staleMigrateRes.ok, false, "古いリビジョンでの移行更新は拒否されるべき");
+  assertEqual(staleMigrateRes.code, "REVISION_CONFLICT", "REVISION_CONFLICTが返るべき");
+  assertEqual(
+    sharedHub.storageData.annotationsYaml,
+    customYamlAfterMigration,
+    "パネルAの移行後編集が保護されるべき"
+  );
+  assertEqual(
+    panelB.elements["yaml-input"].value,
+    customYamlAfterMigration,
+    "パネルBも最新内容に同期されているべき"
+  );
+});
+
+test("multi-window: 初期化のSTORAGE_GET_STATE応答待ち中に他パネルがYAMLと選択ルールセットを更新しても古いスナップショットで確定せず再読込する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+      selectedRulesets: {},
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  let releasePanelBFirstGet = () => {};
+  let panelBGetCount = 0;
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (message && message.type === "STORAGE_GET_STATE") {
+        panelBGetCount += 1;
+        if (panelBGetCount === 1) {
+          await new Promise((resolve) => {
+            releasePanelBFirstGet = resolve;
+          });
+        }
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // パネルBは初期化の応答待ち（loading）状態
+  assertEqual(panelB.sidepanel.getStateSnapshot().storageState, "loading", "パネルBは読込中であるべき");
+  assertEqual(panelB.elements["yaml-input"].disabled, true, "読込中はエディタが無効であるべき");
+
+  // その間にパネルAがYAMLと選択ルールセットを更新（onChangedがloading中のパネルBへ届く）
+  const updatedYaml = MULTI_PAGE_YAML.replace("area定義一覧ページ", "最新area一覧ページ");
+  panelA.elements["yaml-input"].value = updatedYaml;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  panelA.elements["ruleset-select"].value = "操作手順説明";
+  panelA.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "ストレージはrev=2へ進んでいるべき");
+
+  // 古いrev=1スナップショットを持っていたパネルBの初回STORAGE_GET_STATE応答を解放
+  releasePanelBFirstGet();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelBGetCount >= 2, true, "初期化中変更を検知して最新状態を再読込するべき");
+  assertEqual(panelB.sidepanel.getStateSnapshot().storageState, "ready", "パネルBがreadyへ遷移するべき");
+  assertEqual(panelB.sidepanel.getStateSnapshot().knownYamlRevision, 2, "最新リビジョン2で確定するべき");
+  assertEqual(panelB.elements["yaml-input"].value, updatedYaml, "最新YAMLで画面が確定するべき");
+  assertEqual(
+    panelB.elements["current-page-name"].textContent,
+    "最新area一覧ページ",
+    "最新ページ名が表示されるべき"
+  );
+  assertEqual(
+    panelB.elements["current-ruleset-name"].textContent,
+    "操作手順説明",
+    "他パネルが更新した選択ルールセットも反映されるべき"
+  );
+
+  // パネルBがそのまま編集保存しても古いリビジョンによる競合にならず rev=3 へ保存できる
+  const editFromB = updatedYaml.replace("操作手順説明", "Bからの更新ルール");
+  panelB.elements["yaml-input"].value = editFromB;
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    panelB.elements["conflict-banner"].className.includes("visible"),
+    false,
+    "最新リビジョン同期済みなので競合にならないべき"
+  );
+  assertEqual(sharedHub.storageData.annotationsYaml, editFromB, "パネルBの保存が成功するべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "リビジョンが3へ進むべき");
+});
+
+test("multi-window: 初期化の読込中に他パネルが旧設定移行を完了しても移行バナーのまま確定せず最新状態で確定する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "https://example.com/",
+  });
+  flushMicrotasks();
+
+  let releasePanelBFirstGet = () => {};
+  let panelBGetCount = 0;
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "https://example.com/",
+    runtimeResponseGate: async (message) => {
+      if (message && message.type === "STORAGE_GET_STATE") {
+        panelBGetCount += 1;
+        if (panelBGetCount === 1) {
+          await new Promise((resolve) => {
+            releasePanelBFirstGet = resolve;
+          });
+        }
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // パネルBが移行待ちスナップショットを受信する前にパネルAが移行完了
+  panelA.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  releasePanelBFirstGet();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelBGetCount >= 2, true, "初期化中移行を検知して再読込するべき");
+  assertEqual(panelB.sidepanel.getStateSnapshot().isMigrationPending, false, "移行待ち解除で確定するべき");
+  assertEqual(
+    panelB.elements["legacy-migration-banner"].className.includes("visible"),
+    false,
+    "移行確認バナーは非表示であるべき"
+  );
+  assertEqual(panelB.elements["yaml-input"].disabled, false, "エディタが有効化されるべき");
+  assertEqual(
+    panelB.elements["yaml-input"].value,
+    sharedHub.storageData.annotationsYaml,
+    "移行済みYAMLが表示されるべき"
+  );
+});
+
+test("multi-window: 競合バナーの最新設定読込の応答待ち中に他パネルがさらに更新しても古い読込結果で巻き戻らない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+
+  let blockReloadGet = false;
+  let releaseReloadGet = () => {};
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockReloadGet && message && message.type === "STORAGE_GET_STATE") {
+        blockReloadGet = false;
+        await new Promise((resolve) => {
+          releaseReloadGet = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // パネルBをローカル編集状態にし、パネルAがrev=2を保存 -> パネルBが競合状態に入る
+  panelB.elements["yaml-input"].value = MULTI_PAGE_YAML.replace("画面構成説明", "Bのローカル編集");
+  panelB.elements["yaml-input"].dispatchEvent("input");
+
+  const yamlV2 = MULTI_PAGE_YAML.replace("画面構成説明", "Aのrev2");
+  panelA.elements["yaml-input"].value = yamlV2;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict, true, "Bは競合状態であるべき");
+
+  // パネルBが「最新設定を読み込む」を押下し、rev=2応答を保留
+  blockReloadGet = true;
+  panelB.elements["reload-latest-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  // 応答待ち中にパネルAがrev=3を保存
+  const yamlV3 = MULTI_PAGE_YAML.replace("画面構成説明", "Aのrev3");
+  panelA.elements["yaml-input"].value = yamlV3;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // 古いrev=2応答を解放
+  releaseReloadGet();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.elements["yaml-input"].value, yamlV3, "rev=2で巻き戻らず最新のrev=3が表示されるべき");
+  assertEqual(panelB.sidepanel.getStateSnapshot().knownYamlRevision, 3, "knownYamlRevisionは3であるべき");
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict,
+    false,
+    "最新同期後に競合状態が解消されるべき"
+  );
+});
+
+test("multi-window: 初期化中に外部変更が上限回数を超えて割り込み続けた場合は古い状態で編集許可せずエラー状態にする", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  let injectContinuousChanges = true;
+  let changeCounter = 1;
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (injectContinuousChanges && message && message.type === "STORAGE_GET_STATE") {
+        changeCounter += 1;
+        sharedHub.onChanged.fire(
+          {
+            annotationsYaml: {
+              oldValue: MULTI_PAGE_YAML,
+              newValue: MULTI_PAGE_YAML.replace("画面構成説明", `連続更新-${changeCounter}`),
+            },
+            yamlRevision: { oldValue: changeCounter - 1, newValue: changeCounter },
+            storageGeneration: { oldValue: "initial", newValue: "initial" },
+            yamlMutationId: { oldValue: null, newValue: `mut-other-${changeCounter}` },
+          },
+          "local"
+        );
+      }
+    },
+  });
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.sidepanel.getStateSnapshot().storageState,
+    "error",
+    "収束しない場合は古い状態でreadyにせずerror状態になるべき"
+  );
+  assertEqual(env.elements["yaml-input"].disabled, true, "エラー状態ではエディタが無効であるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "エラー状態ではApplyが無効であるべき");
+
+  // 連続変更が止まったら再読み込みで正常復旧できる
+  injectContinuousChanges = false;
+  env.elements["retry-load-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.sidepanel.getStateSnapshot().storageState, "ready", "再読み込みでreadyへ復旧するべき");
+  assertEqual(env.elements["yaml-input"].disabled, false, "復旧後はエディタが有効化されるべき");
+});
+
+test("sidepanel: 警告表示とエラー表示は独立しており警告表示後に保存失敗してもエラーが警告に上書きされない", () => {
+  const yamlWithWarning = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "area一覧"',
+    '    url_pattern: "http://.*/area"',
+    "    rulesets:",
+    '      - name: "警告あり"',
+    "        rules:",
+    '          - selector: "a"',
+    '            color: ["red"]',
+  ].join("\n");
+
+  const env = createSidepanelEnv(jsyaml, [], { ok: true, count: 1, warnings: ["content警告"] }, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: yamlWithWarning },
+  });
+  flushMicrotasks();
+
+  // 正常適用して警告を表示
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.elements["warning-message"].className.includes("warning"), true, "警告領域に表示されるべき");
+  assertEqual(env.elements["error-message"].className.includes("visible"), false, "エラー領域は空であるべき");
+
+  // その後デバウンス保存が失敗しても警告領域とは独立してエラー領域に表示される
+  env.hub.setStorageSetError("QUOTA_BYTES");
+  env.elements["yaml-input"].value = yamlWithWarning + "\n";
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.elements["error-message"].className.includes("error"), true, "エラー領域に保存失敗が表示されるべき");
+  assertEqual(env.elements["warning-message"].className.includes("warning"), true, "警告領域も独立して保持されるべき");
+});
+
+test("multi-window: 外部変更後に遅延したSTORAGE_UPDATE_YAMLレスポンスが届いても状態が巻き戻らずApplyが中止される", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const sentA = [];
+  let blockPanelAUpdateResponse = false;
+  let releasePanelAUpdateResponse = () => {};
+  const panelA = createSidepanelEnv(jsyaml, sentA, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockPanelAUpdateResponse && message && message.type === "STORAGE_UPDATE_YAML") {
+        blockPanelAUpdateResponse = false;
+        await new Promise((resolve) => {
+          releasePanelAUpdateResponse = resolve;
+        });
+      }
+    },
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // パネルAが編集してApply（backgroundでのrev=2保存は完了するが、パネルAへのレスポンスだけ遅延）
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aのルール").replace("area定義一覧ページ", "Aのページ名");
+  panelA.elements["yaml-input"].value = yamlFromA;
+  blockPanelAUpdateResponse = true;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "Aの保存自体はrev=2として完了しているべき");
+
+  // レスポンス遅延中にパネルBがrev=3を保存 -> onChangedでパネルAの表示YAMLはBの最新へ更新される
+  const yamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの最新ルール").replace("area定義一覧ページ", "Bの最新ページ名");
+  panelB.elements["yaml-input"].value = yamlFromB;
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "Bの保存でrev=3へ進んでいるべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "パネルAの表示は既にBの最新YAMLへ同期済み");
+
+  // 遅延していたパネルAの古い保存レスポンス(rev=2)を解放
+  releasePanelAUpdateResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA.length, 0, "表示YAMLと異なる古いルールをタブへ送信せずApplyを中止するべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "表示YAMLは最新のyamlFromBのまま維持されるべき");
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 3, "knownYamlRevisionがrev=2へ巻き戻らないべき");
+  assertEqual(
+    panelA.elements["current-page-name"].textContent,
+    "Bの最新ページ名",
+    "ページ名UIも古いyamlFromAへ巻き戻らないべき"
+  );
+  assertEqual(
+    panelA.elements["current-ruleset-name"].textContent,
+    "Bの最新ルール",
+    "ルールセット名UIも古いyamlFromAへ巻き戻らないべき"
+  );
+  assertEqual(
+    panelA.elements["error-message"].className.includes("visible"),
+    true,
+    "中断理由のメッセージが表示されるべき"
+  );
+
+  // 確認後に再度Applyすれば最新のyamlFromBのルールが正しく適用される
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sentA.length, 1, "再実行では最新ルールが1回送信されるべき");
+  assertEqual(
+    panelA.elements["status-message"].textContent.includes("Bの最新ルール"),
+    true,
+    "最新ルールセットが適用されたことが通知されるべき"
+  );
+});
+
+test("multi-window: 外部リセットで世代が切り替わった後に遅延した旧世代の保存レスポンスが届いても巻き戻らずApplyが中止される", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 5,
+      storageGeneration: "initial",
+    },
+  });
+
+  const sentA = [];
+  let blockPanelAUpdateResponse = false;
+  let releasePanelAUpdateResponse = () => {};
+  const panelA = createSidepanelEnv(jsyaml, sentA, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockPanelAUpdateResponse && message && message.type === "STORAGE_UPDATE_YAML") {
+        blockPanelAUpdateResponse = false;
+        await new Promise((resolve) => {
+          releasePanelAUpdateResponse = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // パネルAがrev=6を保存するがレスポンスが遅延
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの旧世代更新");
+  panelA.elements["yaml-input"].value = yamlFromA;
+  blockPanelAUpdateResponse = true;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // レスポンス遅延中に別パネルがエラー復旧リセットを実行（新世代 + rev=1）
+  sharedHub.setStorageGetError("disk read error");
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+  panelB.elements["reset-default-btn"].dispatchEvent("click");
+  panelB.elements["confirm-reset-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  sharedHub.setStorageGetError(null);
+
+  const newGeneration = sharedHub.storageData.storageGeneration;
+  assertEqual(newGeneration !== "initial", true, "新世代IDが発行されているべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 1, "新世代のリビジョンは1であるべき");
+
+  // 遅延していた旧世代(initial, rev=6 > 1)のレスポンスを解放
+  releasePanelAUpdateResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA.length, 0, "旧世代のルールはタブへ送信せずApplyを中止するべき");
+  assertEqual(
+    panelA.sidepanel.getStateSnapshot().knownStorageGeneration,
+    newGeneration,
+    "knownStorageGenerationが旧世代initialへ巻き戻らないべき"
+  );
+  assertEqual(
+    panelA.sidepanel.getStateSnapshot().knownYamlRevision,
+    1,
+    "knownYamlRevisionが旧世代の6へ巻き戻らないべき"
+  );
+  assertEqual(
+    panelA.elements["yaml-input"].value,
+    panelA.config.DEFAULT_YAML,
+    "表示YAMLはリセット後の既定YAMLのまま維持されるべき"
+  );
+});
+
+test("multi-window: 競合解決の強制上書きレスポンス遅延中に他パネルがさらに更新しても古いレスポンスで巻き戻らない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+
+  let blockPanelBOverwriteResponse = false;
+  let releasePanelBOverwriteResponse = () => {};
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockPanelBOverwriteResponse && message && message.type === "STORAGE_FORCE_OVERWRITE_YAML") {
+        blockPanelBOverwriteResponse = false;
+        await new Promise((resolve) => {
+          releasePanelBOverwriteResponse = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // パネルBがローカル編集、パネルAがrev=2保存 -> パネルBが競合状態
+  const yamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの強制上書きルール");
+  panelB.elements["yaml-input"].value = yamlFromB;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+
+  const yamlFromA1 = MULTI_PAGE_YAML.replace("画面構成説明", "Aのrev2ルール");
+  panelA.elements["yaml-input"].value = yamlFromA1;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict, true, "Bは競合状態であるべき");
+
+  // パネルBが強制上書きを実行（rev=3）し、レスポンスを保留
+  blockPanelBOverwriteResponse = true;
+  panelB.elements["overwrite-yaml-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "Bの強制上書き自体はrev=3で保存済み");
+
+  // レスポンス保留中にパネルAがさらにrev=4を保存
+  const yamlFromA2 = MULTI_PAGE_YAML.replace("画面構成説明", "Aの最新rev4ルール").replace(
+    "area定義一覧ページ",
+    "Aの最新rev4ページ"
+  );
+  panelA.elements["yaml-input"].value = yamlFromA2;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sharedHub.storageData.yamlRevision, 4, "Aの更新でrev=4へ進んでいるべき");
+
+  // 遅延していたBの強制上書きレスポンス(rev=3)を解放
+  releasePanelBOverwriteResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.elements["yaml-input"].value, yamlFromA2, "表示YAMLは最新のrev=4を維持するべき");
+  assertEqual(panelB.sidepanel.getStateSnapshot().knownYamlRevision, 4, "knownYamlRevisionが3へ巻き戻らないべき");
+  assertEqual(
+    panelB.elements["current-page-name"].textContent,
+    "Aの最新rev4ページ",
+    "古いyamlFromBでUIが上書きされないべき"
+  );
+  assertEqual(
+    panelB.elements["current-ruleset-name"].textContent,
+    "Aの最新rev4ルール",
+    "選択中ルール表示も最新のrev=4と一致するべき"
+  );
+});
+
+test("multi-window: 遅延保存レスポンス到着前にローカル追加入力と外部更新で競合していた場合、古いレスポンスで競合状態やローカル編集が消されない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  let blockPanelAUpdateResponse = false;
+  let releasePanelAUpdateResponse = () => {};
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockPanelAUpdateResponse && message && message.type === "STORAGE_UPDATE_YAML") {
+        blockPanelAUpdateResponse = false;
+        await new Promise((resolve) => {
+          releasePanelAUpdateResponse = resolve;
+        });
+      }
+    },
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // パネルAがedit1をデバウンス保存し、レスポンスを保留
+  const edit1 = MULTI_PAGE_YAML.replace("画面構成説明", "Aの編集1");
+  panelA.elements["yaml-input"].value = edit1;
+  panelA.elements["yaml-input"].dispatchEvent("input");
+  blockPanelAUpdateResponse = true;
+  panelA.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // レスポンス待ち中にパネルAでさらにedit2へ追加入力
+  const edit2 = MULTI_PAGE_YAML.replace("画面構成説明", "Aのローカル編集2");
+  panelA.elements["yaml-input"].value = edit2;
+  panelA.elements["yaml-input"].dispatchEvent("input");
+
+  // パネルBがrev=3を保存 -> パネルAはedit2を保持したまま競合状態に入る
+  const yamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bのrev3保存");
+  panelB.elements["yaml-input"].value = yamlFromB;
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(panelA.sidepanel.getStateSnapshot().hasExternalYamlConflict, true, "Aは競合状態に入るべき");
+
+  // 遅延していたedit1(rev=2)のレスポンスを解放
+  releasePanelAUpdateResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelA.sidepanel.getStateSnapshot().hasExternalYamlConflict, true, "古いレスポンスで競合状態が解除されないべき");
+  assertEqual(panelA.elements["conflict-banner"].className.includes("visible"), true, "競合バナーが維持されるべき");
+  assertEqual(panelA.elements["yaml-input"].value, edit2, "ローカル編集中のedit2が破壊されないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromB, "ストレージの最新yamlFromBが維持されるべき");
+});
+
+test("multi-window: 外部更新後に遅れて届いた自己mutationのonChangedイベントでリビジョンや世代が巻き戻らない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // パネルAがrev=2を保存（mutationIdを記録）
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aのrev2");
+  panelA.elements["yaml-input"].value = yamlFromA;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  const selfMutationId = sharedHub.storageData.yamlMutationId;
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "rev=2になっているべき");
+
+  // パネルBがrev=3を保存
+  const yamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bのrev3");
+  panelB.elements["yaml-input"].value = yamlFromB;
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 3, "パネルAはrev=3へ同期済み");
+
+  // 遅れて届いた古い自己mutationイベント(rev=2)を再配信しても巻き戻らない
+  sharedHub.onChanged.fire(
+    {
+      annotationsYaml: { oldValue: MULTI_PAGE_YAML, newValue: yamlFromA },
+      yamlRevision: { oldValue: 1, newValue: 2 },
+      storageGeneration: { oldValue: "initial", newValue: "initial" },
+      yamlMutationId: { oldValue: null, newValue: selfMutationId },
+    },
+    "local"
+  );
+
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 3, "古い自己イベントでrev=2へ巻き戻らないべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "表示YAMLも最新のyamlFromBのまま維持されるべき");
+});
+
+test("multi-window: 移行競合中は上書き保存ボタンが無効化され空YAMLによる強制上書きがブロックされ最新状態の再読込が要求される", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "https://example.com/",
+  });
+  flushMicrotasks();
+
+  assertEqual(panelB.sidepanel.getStateSnapshot().isMigrationPending, true, "パネルBは移行確認待ちであるべき");
+  assertEqual(panelB.elements["yaml-input"].value, "", "移行確認待ち中はエディタが空であるべき");
+  assertEqual(panelB.elements["overwrite-yaml-btn"].disabled, true, "移行中はOverwriteボタンが無効であるべき");
+
+  // 別パネルが先行して移行を完了したが、パネルBへonChangedが届く前のCAS競合レースを模擬
+  const migratedByOtherPanel = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "他パネル移行済み"',
+    '    url_pattern: ".*"',
+    "    rulesets:",
+    '      - name: "移行ルール"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+  sharedHub.storageData.annotationsYaml = migratedByOtherPanel;
+  sharedHub.storageData.yamlRevision = 1;
+  sharedHub.storageData.storageGeneration = "initial";
+  sharedHub.storageData.legacyMigrationHandled = true;
+
+  // パネルBで「新形式へ自動移行」を押下 -> CAS競合が発生
+  panelB.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.sidepanel.getStateSnapshot().isMigrationPending, true, "競合後はまだ移行待ちのまま");
+  assertEqual(panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict, true, "競合状態に入るべき");
+  assertEqual(panelB.elements["conflict-banner"].className.includes("visible"), true, "競合バナーが表示されるべき");
+  assertEqual(panelB.elements["overwrite-yaml-btn"].disabled, true, "移行競合中はOverwriteが無効化されるべき");
+  assertEqual(panelB.elements["reload-latest-btn"].disabled, false, "最新設定を読み込むボタンは有効であるべき");
+  assertEqual(
+    panelB.elements["conflict-message"].textContent.includes("最新設定を読み込む"),
+    true,
+    "競合バナーで最新状態の再読込を要求するべき"
+  );
+
+  // 直接クリックイベントを発火しても空YAMLで強制上書きされない
+  const setsBeforeOverwriteAttempt = sharedHub.storageSets.length;
+  panelB.elements["overwrite-yaml-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    sharedHub.storageSets.length,
+    setsBeforeOverwriteAttempt,
+    "移行中の強制上書き試行でストレージへ書き込まないべき"
+  );
+  assertEqual(
+    sharedHub.storageData.annotationsYaml,
+    migratedByOtherPanel,
+    "他パネルの移行済みYAMLが空YAMLで破壊されないべき"
+  );
+  assertEqual(
+    panelB.elements["error-message"].textContent.includes("最新設定を読み込む"),
+    true,
+    "最新設定の読み込みを要求するエラーが表示されるべき"
+  );
+
+  // 「最新設定を読み込む」で最新状態を読み込むと正常に競合・移行待ちが解消される
+  panelB.elements["reload-latest-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.sidepanel.getStateSnapshot().isMigrationPending, false, "再読込後は移行待ちが解消されるべき");
+  assertEqual(panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict, false, "再読込後は競合が解消されるべき");
+  assertEqual(panelB.elements["yaml-input"].value, migratedByOtherPanel, "最新の移行済みYAMLが読み込まれるべき");
+  assertEqual(panelB.elements["yaml-input"].disabled, false, "エディタが有効化されるべき");
+});
+
+test("multi-window: 移行保存のレスポンス遅延中に他パネルがさらに更新しても移行直後YAMLで最新状態を巻き戻さない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+
+  let blockPanelAMigrateResponse = false;
+  let releasePanelAMigrateResponse = () => {};
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "https://example.com/",
+    runtimeResponseGate: async (message) => {
+      if (blockPanelAMigrateResponse && message && message.type === "STORAGE_UPDATE_YAML") {
+        blockPanelAMigrateResponse = false;
+        await new Promise((resolve) => {
+          releasePanelAMigrateResponse = resolve;
+        });
+      }
+    },
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "https://example.com/",
+  });
+  flushMicrotasks();
+
+  // パネルAが移行を実行（rev=1保存済みだがパネルAへのレスポンスは遅延）
+  blockPanelAMigrateResponse = true;
+  panelA.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // パネルBはonChangedで移行完了を受け取り、さらに独自編集をrev=2として保存
+  const editedByB = panelB.elements["yaml-input"].value.replace("移行されたルールセット", "Bが更新したルール");
+  panelB.elements["yaml-input"].value = editedByB;
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "Bの更新でrev=2になっているべき");
+
+  // 遅延していたパネルAの移行レスポンス(rev=1)を解放
+  releasePanelAMigrateResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelA.elements["yaml-input"].value, editedByB, "移行直後YAMLへ巻き戻らず最新のeditedByBを維持するべき");
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 2, "knownYamlRevisionも2を維持するべき");
+  assertEqual(panelA.sidepanel.getStateSnapshot().isMigrationPending, false, "移行待ちは解除されているべき");
+});
+
+test("multi-window: 別パネルの保存が完了済みでonChanged未着のままApplyしても送信直前のブローカー確認で古いルールを送信せず最新設定へ同期する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const sentA = [];
+  let blockTabQuery = false;
+  let releaseTabQuery = () => {};
+  const panelA = createSidepanelEnv(jsyaml, sentA, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    tabQueryGate: async () => {
+      if (blockTabQuery) {
+        blockTabQuery = false;
+        await new Promise((resolve) => {
+          releaseTabQuery = resolve;
+        });
+      }
+    },
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // パネルAがrev=2を保存後、タブ取得で待機する
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの古いルール").replace("area定義一覧ページ", "Aの古いページ");
+  panelA.elements["yaml-input"].value = yamlFromA;
+  blockTabQuery = true;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "パネルAの保存はrev=2として完了しているべき");
+
+  // onChangedの配信を抑止した状態で、パネルBがrev=3を保存完了（パネルAへonChangedは未着）
+  sharedHub.setSuppressOnChanged(true);
+  const yamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの最新ルール").replace("area定義一覧ページ", "Bの最新ページ");
+  let resB = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: yamlFromB,
+      expectedGeneration: "initial",
+      expectedRevision: 2,
+      mutationId: "mut-b-unnotified",
+    })
+    .then((r) => {
+      resB = r;
+    });
+  flushMicrotasks();
+  assertEqual(resB && resB.ok, true, "パネルBのrev=3保存は成功しているべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "ストレージ上はrev=3へ進んでいるべき");
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 2, "onChanged未着のためパネルAのローカル認識はまだrev=2");
+
+  // パネルAのタブ取得を解放 -> 送信直前のブローカー再確認でrev=3を検知し送信中止
+  releaseTabQuery();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA.length, 0, "onChanged未着でも古いrev=2のルールをタブへ送信しないべき");
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 3, "パネルAはブローカーの最新rev=3へ同期されるべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "パネルAのエディタも最新YAMLへ同期されるべき");
+  assertEqual(
+    panelA.elements["current-ruleset-name"].textContent,
+    "Bの最新ルール",
+    "UIも最新ルールセットへ同期されるべき"
+  );
+  assertEqual(
+    panelA.elements["error-message"].className.includes("visible"),
+    true,
+    "中断エラーが表示されるべき"
+  );
+
+  // 遅延していたonChangedを後から解放しても状態は壊れない
+  sharedHub.setSuppressOnChanged(false);
+  sharedHub.flushDeferredOnChanged();
+  flushMicrotasks();
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 3, "遅延onChanged後もrev=3を維持するべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "遅延onChanged後も最新YAMLを維持するべき");
+});
+
+test("multi-window: onChanged未着のまま保存レスポンス遅延中に別パネルが更新またはリセットしても古い状態を採用せず送信しない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const sentA = [];
+  let blockPanelAUpdateResponse = false;
+  let releasePanelAUpdateResponse = () => {};
+  const panelA = createSidepanelEnv(jsyaml, sentA, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockPanelAUpdateResponse && message && message.type === "STORAGE_UPDATE_YAML") {
+        blockPanelAUpdateResponse = false;
+        await new Promise((resolve) => {
+          releasePanelAUpdateResponse = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // パネルAがrev=2を保存するがレスポンスが遅延
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの遅延保存");
+  panelA.elements["yaml-input"].value = yamlFromA;
+  blockPanelAUpdateResponse = true;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "Aの保存はrev=2完了済み");
+
+  // onChangedを抑止したまま、別パネルが新世代へリセット（generation変更 + rev=1）
+  sharedHub.setSuppressOnChanged(true);
+  let resetRes = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_RESET_DEFAULT",
+      yaml: panelA.config.DEFAULT_YAML,
+      markLegacyHandled: true,
+      mutationId: "mut-reset-unnotified",
+    })
+    .then((r) => {
+      resetRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(resetRes && resetRes.ok, true, "リセットは成功しているべき");
+  const newGeneration = resetRes.state.storageGeneration;
+  assertEqual(newGeneration !== "initial", true, "新世代が発行されているべき");
+
+  // 遅延していたrev=2レスポンスを解放（onChangedは依然として未着）
+  releasePanelAUpdateResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA.length, 0, "onChanged未着でも旧世代のルールを送信しないべき");
+  assertEqual(
+    panelA.sidepanel.getStateSnapshot().knownStorageGeneration,
+    newGeneration,
+    "新世代へ同期されるべき"
+  );
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 1, "新世代rev=1へ同期されるべき");
+  assertEqual(
+    panelA.elements["yaml-input"].value,
+    panelA.config.DEFAULT_YAML,
+    "リセット後の既定YAMLへ同期されるべき"
+  );
+  sharedHub.setSuppressOnChanged(false);
+});
+
+test("multi-window: content.js再注入中に別パネルが保存完了（onChanged未着）した場合、再送前のブローカー検証で古いルールを再送しない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const sentA = [];
+  let sendAttemptCount = 0;
+  let executeScriptCount = 0;
+  let releaseExecuteScript = () => {};
+
+  const panelA = createSidepanelEnv(
+    jsyaml,
+    sentA,
+    () => {
+      sendAttemptCount += 1;
+      if (sendAttemptCount === 1) {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      }
+      return { ok: true, count: 1, warnings: [] };
+    },
+    {
+      sharedHub,
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      executeScript: async () => {
+        executeScriptCount += 1;
+        await new Promise((resolve) => {
+          releaseExecuteScript = resolve;
+        });
+        return [];
+      },
+    }
+  );
+  flushMicrotasks();
+
+  // パネルAがApply -> 初回送信が未注入エラーで失敗し executeScript 待ちになる
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの再注入前ルール");
+  panelA.elements["yaml-input"].value = yamlFromA;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sendAttemptCount, 1, "初回sendMessageが1回試行されて失敗しているべき");
+  assertEqual(executeScriptCount, 1, "content.jsの再注入が開始されているべき");
+
+  // 再注入完了待ちの間に、onChanged未着のまま別パネルがrev=3を保存完了
+  sharedHub.setSuppressOnChanged(true);
+  const yamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの最新ルール").replace("area定義一覧ページ", "Bの最新ページ");
+  let resB = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: yamlFromB,
+      expectedGeneration: "initial",
+      expectedRevision: 2,
+      mutationId: "mut-b-during-inject",
+    })
+    .then((r) => {
+      resB = r;
+    });
+  flushMicrotasks();
+  assertEqual(resB && resB.ok, true, "再注入中の別パネル保存は成功しているべき");
+
+  // 再注入完了を解放 -> 再送前のブローカー再検証でrev=3を検知し再送を中止するべき
+  releaseExecuteScript();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sendAttemptCount, 1, "再注入後の再送（2回目のsendMessage）は実行されないべき");
+  assertEqual(sentA.length, 1, "成功する再送メッセージは送信されないべき");
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 3, "パネルAは最新rev=3へ同期されるべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "エディタも最新のyamlFromBへ同期されるべき");
+  assertEqual(
+    panelA.elements["error-message"].className.includes("visible"),
+    true,
+    "再送中断のエラーが表示されるべき"
+  );
+  sharedHub.setSuppressOnChanged(false);
+});
+
+test("multi-window: ドロップダウン切替で別パネルの保存完了済みかつonChanged未着なら選択保存も古いルール送信も中断して最新設定へ同期する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const sentA = [];
+  const panelA = createSidepanelEnv(jsyaml, sentA, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // onChangedを抑止したまま、別パネルが別ルール構成(rev=2)を保存完了
+  sharedHub.setSuppressOnChanged(true);
+  const yamlFromB = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "Bが更新したページ"',
+    '    url_pattern: "http://.*/area"',
+    "    rulesets:",
+    '      - name: "新ルールのみ"',
+    "        rules:",
+    '          - selector: "h1"',
+  ].join("\n");
+  let resB = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: yamlFromB,
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+      mutationId: "mut-b-before-dropdown",
+    })
+    .then((r) => {
+      resB = r;
+    });
+  flushMicrotasks();
+  assertEqual(resB && resB.ok, true, "別パネルのrev=2保存は成功しているべき");
+
+  // パネルAはonChanged未着のためまだ古いルールセット「操作手順説明」を選べてしまう -> 切替実行
+  panelA.elements["ruleset-select"].value = "操作手順説明";
+  panelA.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA.length, 0, "古いルールセットをタブへ送信しないべき");
+  assertEqual(
+    sharedHub.storageData.selectedRulesets,
+    undefined,
+    "古いYAMLのルールセット選択をストレージへ保存しないべき"
+  );
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 2, "最新rev=2へ同期されるべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "最新YAMLへ同期されるべき");
+  assertEqual(
+    panelA.elements["current-ruleset-name"].textContent,
+    "新ルールのみ",
+    "UIも最新ルールセットへ更新されるべき"
+  );
+  sharedHub.setSuppressOnChanged(false);
+});
+
+test("multi-window: ドロップダウン切替の再注入中に別パネルが保存完了（onChanged未着）した場合、再送前のブローカー検証で古いルールを再送しない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const sentA = [];
+  let sendAttemptCount = 0;
+  let releaseExecuteScript = () => {};
+
+  const panelA = createSidepanelEnv(
+    jsyaml,
+    sentA,
+    () => {
+      sendAttemptCount += 1;
+      if (sendAttemptCount === 1) {
+        throw new Error("Receiving end does not exist.");
+      }
+      return { ok: true, count: 1, warnings: [] };
+    },
+    {
+      sharedHub,
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      executeScript: async () => {
+        await new Promise((resolve) => {
+          releaseExecuteScript = resolve;
+        });
+        return [];
+      },
+    }
+  );
+  flushMicrotasks();
+
+  panelA.elements["ruleset-select"].value = "操作手順説明";
+  panelA.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sendAttemptCount, 1, "初回sendMessageが失敗して再注入待ちであるべき");
+
+  // 再注入中にonChanged未着のまま別パネルがrev=2へ更新
+  sharedHub.setSuppressOnChanged(true);
+  const yamlFromB = MULTI_PAGE_YAML.replace("操作手順説明", "Bの新しい手順");
+  let resB = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: yamlFromB,
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+      mutationId: "mut-b-dropdown-inject",
+    })
+    .then((r) => {
+      resB = r;
+    });
+  flushMicrotasks();
+  assertEqual(resB && resB.ok, true, "別パネル更新は成功しているべき");
+
+  releaseExecuteScript();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sendAttemptCount, 1, "再注入後に古いルールを再送しないべき");
+  assertEqual(panelA.sidepanel.getStateSnapshot().knownYamlRevision, 2, "最新rev=2へ同期されるべき");
+  assertEqual(panelA.elements["yaml-input"].value, yamlFromB, "最新YAMLへ同期されるべき");
+  sharedHub.setSuppressOnChanged(false);
+});
+
+test("multi-window: 通常CAS競合後に空文字または不正なYAMLではOverwriteボタンが無効化されクリックしても保存前に検証でブロックされる", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // パネルBが有効なローカル編集中（デバウンス前）に、パネルAがonChanged未着で先にrev=2保存 -> 通常CAS競合
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの有効な設定");
+  const validDraftFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの編集中設定");
+  panelB.elements["yaml-input"].value = validDraftFromB;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+
+  sharedHub.setSuppressOnChanged(true);
+  panelA.elements["yaml-input"].value = yamlFromA;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  sharedHub.setSuppressOnChanged(false);
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "パネルAの有効設定がrev=2で保存されているべき");
+
+  // パネルBでApply実行 -> 通常CAS競合発生
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict, true, "パネルBは競合状態に入るべき");
+
+  // 競合中にパネルBのエディタを空文字へ編集 -> Overwriteボタンは無効化されるべき
+  panelB.elements["yaml-input"].value = "";
+  panelB.elements["yaml-input"].dispatchEvent("input");
+  assertEqual(
+    panelB.elements["overwrite-yaml-btn"].disabled,
+    true,
+    "空文字へ編集したらOverwriteボタンは無効化されるべき"
+  );
+  assertEqual(
+    panelB.elements["conflict-message"].textContent.includes("上書き保存は無効化"),
+    true,
+    "競合バナーで上書き無効の理由を案内するべき"
+  );
+
+  // 直接クリックイベントを発火しても保存前検証でブロックされ有効設定が破壊されない
+  const setsBeforeEmptyOverwrite = sharedHub.storageSets.length;
+  panelB.elements["overwrite-yaml-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    sharedHub.storageSets.length,
+    setsBeforeEmptyOverwrite,
+    "空文字の強制上書きではストレージへ一切書き込まないべき"
+  );
+  assertEqual(
+    sharedHub.storageData.annotationsYaml,
+    yamlFromA,
+    "パネルAの有効設定が空文字で破壊されないべき"
+  );
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict,
+    true,
+    "ブロック後も競合状態が維持されるべき"
+  );
+  assertEqual(
+    panelB.elements["error-message"].textContent.includes("YAMLを入力してください"),
+    true,
+    "空YAMLの検証エラーが表示されるべき"
+  );
+
+  // 構文エラー・スキーマ不正なYAMLへ編集してもOverwriteは無効のまま保存ブロックされる
+  for (const invalidYaml of ["pages: [", 'version: "2.0"\npages: []', "   \n\t  "]) {
+    panelB.elements["yaml-input"].value = invalidYaml;
+    panelB.elements["yaml-input"].dispatchEvent("input");
+    assertEqual(
+      panelB.elements["overwrite-yaml-btn"].disabled,
+      true,
+      `不正YAML (${JSON.stringify(invalidYaml)}) ではOverwriteボタンが無効であるべき`
+    );
+
+    const setsBefore = sharedHub.storageSets.length;
+    panelB.elements["overwrite-yaml-btn"].dispatchEvent("click");
+    flushMicrotasks();
+    flushMicrotasks();
+    assertEqual(sharedHub.storageSets.length, setsBefore, "不正YAMLでは保存されないべき");
+    assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "有効設定が保持されるべき");
+  }
+
+  // 有効なYAMLへ修正するとOverwriteボタンが再び有効化され上書き保存できる
+  const fixedYamlFromB = MULTI_PAGE_YAML.replace("画面構成説明", "Bの有効な上書き設定");
+  panelB.elements["yaml-input"].value = fixedYamlFromB;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+  assertEqual(
+    panelB.elements["overwrite-yaml-btn"].disabled,
+    false,
+    "有効なYAMLへ修正したらOverwriteボタンが有効化されるべき"
+  );
+
+  panelB.elements["overwrite-yaml-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.annotationsYaml, fixedYamlFromB, "有効なYAMLなら強制上書きできるべき");
+  assertEqual(panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict, false, "上書き成功後に競合が解消されるべき");
+});
+
+test("background: STORAGE_FORCE_OVERWRITE_YAML は空文字・空白のみ・構文エラー・スキーマ不正なYAMLをブローカー側で拒否し有効設定を保護する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 3,
+      storageGeneration: "gen-1",
+    },
+  });
+
+  const invalidCases = [
+    ["空文字", "", "INVALID_YAML"],
+    ["空白のみ", "   \n\t  ", "INVALID_YAML"],
+    ["構文エラー", "version: \"1.0\"\npages: [", "INVALID_YAML"],
+    ["version不正", 'version: "2.0"\npages: []', "INVALID_YAML"],
+    ["pages空配列", 'version: "1.0"\npages: []', "INVALID_YAML"],
+    ["rules空配列", 'version: "1.0"\npages:\n  - name: "p"\n    url_pattern: ".*"\n    rulesets:\n      - name: "r"\n        rules: []', "INVALID_YAML"],
+    ["非文字列", null, "INVALID_ARGUMENT"],
+  ];
+
+  for (const [label, invalidYaml, expectedCode] of invalidCases) {
+    let res = null;
+    sharedHub.background
+      .handleStorageMessage({
+        type: "STORAGE_FORCE_OVERWRITE_YAML",
+        yaml: invalidYaml,
+        mutationId: `mut-invalid-${label}`,
+      })
+      .then((r) => {
+        res = r;
+      });
+    flushMicrotasks();
+
+    assertEqual(res && res.ok, false, `ブローカーは ${label} の強制上書きを拒否するべき`);
+    assertEqual(res && res.code, expectedCode, `${label} のエラーコードが ${expectedCode} であるべき`);
+  }
+
+  assertEqual(sharedHub.storageSets.length, 0, "不正な強制上書きでは1度もストレージへ書き込まないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効設定が一切破壊されないべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "リビジョンも3のまま変化しないべき");
+
+  // importScripts なし環境でも最低限の空文字防御が機能することを確認
+  const fallbackHub = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 2,
+      storageGeneration: "gen-fb",
+    },
+  });
+  let emptyFallbackRes = null;
+  fallbackHub.background
+    .handleStorageMessage({
+      type: "STORAGE_FORCE_OVERWRITE_YAML",
+      yaml: "   ",
+    })
+    .then((r) => {
+      emptyFallbackRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(emptyFallbackRes && emptyFallbackRes.ok, false, "importScriptsなし環境でも空文字を拒否するべき");
+  assertEqual(emptyFallbackRes && emptyFallbackRes.code, "INVALID_YAML", "INVALID_YAMLを返すべき");
+  assertEqual(fallbackHub.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効設定が維持されるべき");
+
+  // sidepanel の直接ストレージフォールバック経路でも空文字・不正YAMLの強制上書きを拒否する
+  const directEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    useDirectStorageFallback: true,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+  flushMicrotasks();
+  directEnv.elements["yaml-input"].value = "";
+  directEnv.elements["yaml-input"].dispatchEvent("input");
+  directEnv.hub.onChanged.fire(
+    {
+      annotationsYaml: { oldValue: MULTI_PAGE_YAML, newValue: MULTI_PAGE_YAML.replace("画面構成説明", "他パネル更新") },
+      yamlRevision: { oldValue: 1, newValue: 2 },
+      storageGeneration: { oldValue: "initial", newValue: "initial" },
+      yamlMutationId: { oldValue: null, newValue: "mut-other" },
+    },
+    "local"
+  );
+  directEnv.hub.storageData.annotationsYaml = MULTI_PAGE_YAML.replace("画面構成説明", "他パネル更新");
+  directEnv.hub.storageData.yamlRevision = 2;
+  assertEqual(directEnv.elements["overwrite-yaml-btn"].disabled, true, "フォールバック経路でも空YAML時はOverwrite無効");
+  const setsBeforeDirect = directEnv.storageSets.length;
+  directEnv.elements["overwrite-yaml-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  assertEqual(directEnv.storageSets.length, setsBeforeDirect, "フォールバック経路でも空YAMLは上書きされないべき");
+});
+
+test("sidepanel: 選択ルールセット保存中にA→B→Aとタブ切替しても完了後に新しい選択状態がAへ復元・再同期される", () => {
+  let blockSelectionSave = false;
+  let releaseSelectionSave = () => {};
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+    storageSetGate: async (items) => {
+      if (blockSelectionSave && Object.prototype.hasOwnProperty.call(items, "selectedRulesets")) {
+        blockSelectionSave = false;
+        await new Promise((resolve) => {
+          releaseSelectionSave = resolve;
+        });
+      }
+    },
+  });
+
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+  assertEqual(env.elements["ruleset-select"].value, "画面構成説明", "初期選択は先頭ルールセット");
+
+  // onChanged未着かつselectedRulesets保存待機中に A -> B -> A へ切り替え
+  sharedHub.setSuppressOnChanged(true);
+  blockSelectionSave = true;
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  env.setTabUrl("http://localhost/settings", 2);
+  env.tabEvents.onActivated.fire({ tabId: 2, windowId: 1 });
+  flushMicrotasks();
+
+  env.setTabUrl("http://localhost/area", 1);
+  env.tabEvents.onActivated.fire({ tabId: 1, windowId: 1 });
+  flushMicrotasks();
+
+  releaseSelectionSave();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["ruleset-select"].value,
+    "操作手順説明",
+    "保存完了後にAの新しい選択状態へ復元・再同期されるべき"
+  );
+  assertEqual(
+    env.elements["current-ruleset-name"].textContent,
+    "操作手順説明",
+    "選択中ルール表示も新しい選択状態へ同期されるべき"
+  );
+  assertEqual(
+    sharedHub.storageData.selectedRulesets["http://localhost/area"],
+    "操作手順説明",
+    "ストレージにも新しい選択状態が保存されているべき"
+  );
+  sharedHub.setSuppressOnChanged(false);
+});
+
+test("sidepanel: デバウンス未保存のYAML編集直後にタブ切替すると保存をフラッシュしてから切替先ページの候補を復元する", () => {
+  const onlyAreaYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "area定義一覧ページ"',
+    '    url_pattern: "http://.*/area"',
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: onlyAreaYaml },
+  });
+  flushMicrotasks();
+
+  // デバウンスタイマー発火前に設定ページを含むYAMLへ編集し、直後に設定ページタブへ切替
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML;
+  env.elements["yaml-input"].dispatchEvent("input");
+  assertEqual(env.storageSets.length, 0, "タブ切替前はデバウンス待ちで未保存");
+
+  env.setTabUrl("http://localhost/settings", 2);
+  env.tabEvents.onActivated.fire({ tabId: 2, windowId: 1 });
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.storageData.annotationsYaml, MULTI_PAGE_YAML, "タブ切替時に未保存YAMLがフラッシュ保存されるべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "フラッシュ後の最新設定を使って切替先ページが復元されるべき"
+  );
+  assertEqual(
+    env.elements["current-ruleset-name"].textContent,
+    "設定項目",
+    "切替先ページのルールセットも最新設定から復元されるべき"
+  );
+});
+
+test("sidepanel: Applyのタブ検索遅延中にタブBへ切り替えるとタブBへ誤描画せずキャンセルする", () => {
+  let blockQuery = false;
+  let releaseQuery = () => {};
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    tabQueryGate: async () => {
+      if (blockQuery) {
+        blockQuery = false;
+        await new Promise((resolve) => {
+          releaseQuery = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // Apply開始時のgetActiveTabを遅延させ、検索完了前にタブBへ切り替え
+  blockQuery = true;
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  env.setTabUrl("http://localhost/settings", 2);
+  env.tabEvents.onActivated.fire({ tabId: 2, windowId: 1 });
+  flushMicrotasks();
+
+  // 遅延していたgetActiveTabがタブBを返す
+  releaseQuery();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "検索中のタブ切替で返ったタブBへ誤描画しないべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "UIは最新のタブBへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("タブが切り替わったため"),
+    true,
+    "タブ切替による適用キャンセルメッセージが表示されるべき"
+  );
+});
+
+test("sidepanel: ルールセット切替のタブ検索遅延中に同名ルールセットを持つ別タブBへ切り替えると誤保存・誤描画せずキャンセルする", () => {
+  const twoSimilarPagesYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "area1"',
+    '    url_pattern: "http://.*/area1$"',
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "操作手順説明"',
+    "        rules:",
+    '          - selector: "button"',
+    '  - name: "area2"',
+    '    url_pattern: "http://.*/area2$"',
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    "        rules:",
+    '          - selector: "h1"',
+    '      - name: "操作手順説明"',
+    "        rules:",
+    '          - selector: "input"',
+  ].join("\n");
+
+  let blockQuery = false;
+  let releaseQuery = () => {};
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area1",
+    storageData: { annotationsYaml: twoSimilarPagesYaml },
+    tabQueryGate: async () => {
+      if (blockQuery) {
+        blockQuery = false;
+        await new Promise((resolve) => {
+          releaseQuery = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  blockQuery = true;
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  env.setTabUrl("http://localhost/area2", 2);
+  env.tabEvents.onActivated.fire({ tabId: 2, windowId: 1 });
+  flushMicrotasks();
+
+  releaseQuery();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "検索中に切り替わった別タブBへ誤描画しないべき");
+  assertEqual(
+    env.storageData.selectedRulesets && env.storageData.selectedRulesets["http://localhost/area2"],
+    undefined,
+    "別タブBのURLへ選択状態を誤保存しないべき"
+  );
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "area2",
+    "UIは最新のタブBへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("タブが切り替わったため"),
+    true,
+    "タブ切替によるキャンセルエラーが表示されるべき"
+  );
+});
+
+test("sidepanel: Apply時に不正なYAMLと保存失敗が同時に起きても保存エラーよりYAML検証エラーを優先表示する", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetError: "QUOTA_BYTES quota exceeded",
+  });
+  flushMicrotasks();
+
+  env.elements["yaml-input"].value = 'version: "1.0"\nnot-pages: true';
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["error-message"].textContent,
+    "'pages' は配列で指定してください。",
+    "保存失敗よりYAML検証エラーを優先して表示するべき"
+  );
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "YAMLエラー",
+    "ページ表示もYAMLエラー状態になるべき"
+  );
+  assertEqual(sentMessages.length, 0, "描画メッセージは送信されないべき");
+});
+
+test("sidepanel: ルールセット切替時に未保存の不正YAMLと保存失敗が同時に起きてもYAML検証エラーを優先表示する", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetError: "QUOTA_BYTES quota exceeded",
+  });
+  flushMicrotasks();
+
+  env.elements["yaml-input"].value = 'version: "1.0"\nnot-pages: true';
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["error-message"].textContent,
+    "'pages' は配列で指定してください。",
+    "切替時の保存失敗よりYAML検証エラーを優先表示するべき"
+  );
+  assertEqual(sentMessages.length, 0, "描画メッセージは送信されないべき");
+});
+
+test("sidepanel: Applyのtabs.queryがonActivatedより先に新規タブBを返してもタブBへ誤描画せずキャンセルする", () => {
+  let blockQuery = false;
+  let releaseQuery = () => {};
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    tabQueryGate: async () => {
+      if (blockQuery) {
+        blockQuery = false;
+        await new Promise((resolve) => {
+          releaseQuery = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  // Apply開始後、onActivated未着のまま実アクティブタブがタブBに変わり、tabs.queryが先にタブBを返す
+  blockQuery = true;
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  env.setTabUrl("http://localhost/settings", 2);
+  releaseQuery();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "onActivated未着でも別タブBへ誤描画しないべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "UIは最新のタブBへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("タブが切り替わったため"),
+    true,
+    "タブ切替による適用キャンセルメッセージが表示されるべき"
+  );
+});
+
+test("sidepanel: ルールセット切替のtabs.queryがonActivatedより先に同名ルールセットを持つ新規タブBを返しても誤保存・誤描画せずキャンセルする", () => {
+  const twoSimilarPagesYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "area1"',
+    '    url_pattern: "http://.*/area1$"',
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "操作手順説明"',
+    "        rules:",
+    '          - selector: "button"',
+    '  - name: "area2"',
+    '    url_pattern: "http://.*/area2$"',
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    "        rules:",
+    '          - selector: "h1"',
+    '      - name: "操作手順説明"',
+    "        rules:",
+    '          - selector: "input"',
+  ].join("\n");
+
+  let blockQuery = false;
+  let releaseQuery = () => {};
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area1",
+    storageData: { annotationsYaml: twoSimilarPagesYaml },
+    tabQueryGate: async () => {
+      if (blockQuery) {
+        blockQuery = false;
+        await new Promise((resolve) => {
+          releaseQuery = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  blockQuery = true;
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  // onActivated未着のまま実アクティブタブがタブBに変わり、tabs.queryが先にタブBを返す
+  env.setTabUrl("http://localhost/area2", 2);
+  releaseQuery();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "onActivated未着でも別タブBへ誤描画しないべき");
+  assertEqual(
+    env.storageData.selectedRulesets && env.storageData.selectedRulesets["http://localhost/area2"],
+    undefined,
+    "別タブBのURLへ選択状態を誤保存しないべき"
+  );
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "area2",
+    "UIは最新のタブBへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("タブが切り替わったため"),
+    true,
+    "タブ切替によるキャンセルエラーが表示されるべき"
+  );
+});
+
+test("sidepanel: クリアのtabs.queryがonActivatedより先に新規タブBを返しても別タブBをクリアせずキャンセルする", () => {
+  let blockQuery = false;
+  let releaseQuery = () => {};
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, { ok: true }, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    tabQueryGate: async () => {
+      if (blockQuery) {
+        blockQuery = false;
+        await new Promise((resolve) => {
+          releaseQuery = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  blockQuery = true;
+  env.elements["clear-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  env.setTabUrl("http://localhost/settings", 2);
+  releaseQuery();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 0, "onActivated未着でも別タブBへクリア送信しないべき");
+  assertEqual(
+    env.elements["current-page-name"].textContent,
+    "設定ページ",
+    "UIは最新のタブBへ同期されるべき"
+  );
+  assertEqual(
+    env.elements["error-message"].textContent.includes("タブが切り替わったため"),
+    true,
+    "タブ切替によるクリアキャンセルメッセージが表示されるべき"
+  );
+});
+
+test("multi-window: 不正YAMLのデバウンス保存・Apply・ルールセット切替・タブ切替フラッシュでは保存せずREVISION_CONFLICTでYAMLエラーを上書きしない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const sentB = [];
+  const panelB = createSidepanelEnv(jsyaml, sentB, undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // パネルAがonChanged未着でrev=2へ更新（パネルBはrev=1のまま -> 保存を試みるとREVISION_CONFLICTになる状態）
+  const yamlFromA = MULTI_PAGE_YAML.replace("画面構成説明", "Aの最新設定");
+  sharedHub.setSuppressOnChanged(true);
+  panelA.elements["yaml-input"].value = yamlFromA;
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  sharedHub.setSuppressOnChanged(false);
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "パネルAの有効設定が保存されているべき");
+  const setsAfterA = sharedHub.storageSets.length;
+
+  const invalidYaml = 'version: "1.0"\nnot-pages: true';
+
+  // 1) デバウンス自動保存: 検証失敗で即終了し、保存も競合エラー上書きも行わない
+  panelB.elements["yaml-input"].value = invalidYaml;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+  panelB.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, setsAfterA, "デバウンス時に不正YAMLを保存しないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "有効な保存済みYAMLが維持されるべき");
+  assertEqual(
+    panelB.elements["error-message"].textContent,
+    "'pages' は配列で指定してください。",
+    "デバウンス時にREVISION_CONFLICTがYAMLエラーを上書きしないべき"
+  );
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().hasExternalYamlConflict,
+    false,
+    "デバウンス検証失敗時に保存経路へ進まず競合状態にも遷移しないべき"
+  );
+
+  // 2) Apply: 検証失敗で即終了し、保存も競合エラー上書きも行わない
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, setsAfterA, "Apply時に不正YAMLを保存しないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "有効な保存済みYAMLが維持されるべき");
+  assertEqual(
+    panelB.elements["error-message"].textContent,
+    "'pages' は配列で指定してください。",
+    "Apply時にREVISION_CONFLICTがYAMLエラーを上書きしないべき"
+  );
+  assertEqual(sentB.length, 0, "不正YAMLでは描画送信しないべき");
+
+  // 3) ルールセット切替: 未保存の不正YAMLがある状態で切替しても保存せずYAMLエラーを維持する
+  panelB.elements["yaml-input"].value = invalidYaml;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+  panelB.elements["ruleset-select"].value = "操作手順説明";
+  panelB.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, setsAfterA, "ルールセット切替時に不正YAMLを保存しないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "有効な保存済みYAMLが維持されるべき");
+  assertEqual(
+    panelB.elements["error-message"].textContent,
+    "'pages' は配列で指定してください。",
+    "ルールセット切替時にREVISION_CONFLICTがYAMLエラーを上書きしないべき"
+  );
+  assertEqual(sentB.length, 0, "不正YAMLでは描画送信しないべき");
+
+  // 4) タブ切替フラッシュ: 未保存の不正YAMLがある状態でタブ切替しても保存せずYAMLエラーを維持する
+  panelB.elements["yaml-input"].value = invalidYaml;
+  panelB.elements["yaml-input"].dispatchEvent("input");
+  panelB.setTabUrl("http://localhost/settings", 3);
+  panelB.tabEvents.onActivated.fire({ tabId: 3, windowId: 1 });
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, setsAfterA, "タブ切替フラッシュ時に不正YAMLを保存しないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, yamlFromA, "有効な保存済みYAMLが維持されるべき");
+  assertEqual(
+    panelB.elements["error-message"].textContent,
+    "'pages' は配列で指定してください。",
+    "タブ切替フラッシュ時にREVISION_CONFLICTがYAMLエラーを上書きしないべき"
+  );
+});
+
+test("sidepanel: 単一ウィンドウでも不正YAMLのデバウンス保存・Apply・ルールセット切替・タブ切替で不正YAMLをストレージへ保存しない", () => {
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  const invalidYaml = 'version: "1.0"\nnot-pages: true';
+
+  // デバウンス保存
+  env.elements["yaml-input"].value = invalidYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.runTimers();
+  flushMicrotasks();
+  assertEqual(env.storageSets.length, 0, "デバウンス保存で不正YAMLを書き込まないべき");
+  assertEqual(env.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効なYAMLが保護されるべき");
+
+  // Apply
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  assertEqual(env.storageSets.length, 0, "Applyで不正YAMLを書き込まないべき");
+  assertEqual(env.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効なYAMLが保護されるべき");
+
+  // ルールセット切替
+  env.elements["yaml-input"].value = invalidYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.elements["ruleset-select"].value = "操作手順説明";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  assertEqual(env.storageSets.length, 0, "ルールセット切替で不正YAMLを書き込まないべき");
+  assertEqual(env.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効なYAMLが保護されるべき");
+
+  // タブ切替フラッシュ
+  env.elements["yaml-input"].value = invalidYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.setTabUrl("http://localhost/settings", 2);
+  env.tabEvents.onActivated.fire({ tabId: 2, windowId: 1 });
+  flushMicrotasks();
+  assertEqual(env.storageSets.length, 0, "タブ切替フラッシュで不正YAMLを書き込まないべき");
+  assertEqual(env.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効なYAMLが保護されるべき");
+});
+
+test("sidepanel: レガシー移行が一部失敗した場合、完了扱いにせず未移行キーの表示・エクスポート・再試行マージ経路を維持する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n    color: "#FF3B30"\n',
+      "yamlConfig:https://example.com/ok": 'rules:\n  - selector: "button"\n    color: "#007AFF"\n',
+      "yamlConfig:https://example.com/broken": "rules: not-an-array",
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "https://example.com/ok",
+  });
+  flushMicrotasks();
+
+  assertEqual(
+    panelA.elements["legacy-migration-banner"].className.includes("visible"),
+    true,
+    "初期状態で移行確認バナーが表示されるべき"
+  );
+
+  // 1) 一部失敗する移行を実行 -> 2件成功・1件失敗
+  panelA.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    sharedHub.storageData.legacyMigrationHandled === true,
+    false,
+    "未移行エントリが残る場合は legacyMigrationHandled を完了(true)にしないべき"
+  );
+  assertDeepEqual(
+    sharedHub.storageData.legacyUnmigratedKeys,
+    ["yamlConfig:https://example.com/broken"],
+    "失敗した旧キーが未移行キー一覧として永続化されるべき"
+  );
+  assertEqual(
+    panelA.elements["legacy-migration-banner"].className.includes("visible"),
+    true,
+    "未移行エントリが残る間は移行バナーが表示され続けるべき"
+  );
+  assertEqual(
+    panelA.elements["legacy-migration-message"].textContent.includes("https://example.com/broken"),
+    true,
+    "未移行キーの情報がバナーに表示されるべき"
+  );
+  assertEqual(panelA.elements["yaml-input"].disabled, false, "移行成功分の編集は可能になるべき");
+  assertEqual(
+    panelA.elements["warning-message"].textContent.includes("スキップ"),
+    true,
+    "スキップ警告が表示されるべき"
+  );
+
+  // 2) パネルを再オープンしても未移行バナーと再試行・エクスポート経路が維持される
+  const panelReloaded = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "https://example.com/ok",
+  });
+  flushMicrotasks();
+
+  assertEqual(
+    panelReloaded.elements["legacy-migration-banner"].className.includes("visible"),
+    true,
+    "再起動後も未移行バナーが消えず表示され続けるべき"
+  );
+  assertEqual(
+    panelReloaded.sidepanel.getStateSnapshot().isMigrationPending,
+    false,
+    "移行済みYAMLがあるため編集ロックにはならないべき"
+  );
+  assertDeepEqual(
+    panelReloaded.sidepanel.getStateSnapshot().legacyUnmigratedKeys,
+    ["yamlConfig:https://example.com/broken"],
+    "再起動後も未移行キー状態が復元されるべき"
+  );
+
+  // 3) エクスポートで未移行エントリをバックアップできる
+  panelReloaded.elements["export-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  const exported = JSON.parse(panelReloaded.sidepanel.getLastExportedLegacyJson());
+  assertEqual(exported.entries.length, 1, "未移行の1件がエクスポートされるべき");
+  assertEqual(
+    exported.entries[0].key,
+    "yamlConfig:https://example.com/broken",
+    "失敗した旧キーがエクスポートに含まれるべき"
+  );
+  assertEqual(exported.entries[0].yaml, "rules: not-an-array", "元の壊れたYAMLがエクスポートされるべき");
+
+  // 4) 破損のまま再試行しても完了にならずバナーが残る
+  panelReloaded.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(
+    panelReloaded.elements["legacy-migration-banner"].className.includes("visible"),
+    true,
+    "再試行失敗時はバナーが維持されるべき"
+  );
+  assertEqual(
+    sharedHub.storageData.legacyMigrationHandled === true,
+    false,
+    "再試行失敗時は完了フラグを立てないべき"
+  );
+
+  // 5) 失敗していた旧キーを修復して再試行すると既存YAMLへマージされて移行完了になる
+  sharedHub.storageLocal.set({
+    "yamlConfig:https://example.com/broken": 'rules:\n  - selector: "h1"\n    color: "#34C759"\n',
+  });
+  flushMicrotasks();
+
+  panelReloaded.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    sharedHub.storageData.legacyMigrationHandled,
+    true,
+    "全未移行エントリの再移行成功で初めて完了フラグが立つべき"
+  );
+  assertDeepEqual(
+    sharedHub.storageData.legacyUnmigratedKeys,
+    [],
+    "完了後は未移行キー一覧が空になるべき"
+  );
+  assertEqual(
+    panelReloaded.elements["legacy-migration-banner"].className.includes("visible"),
+    false,
+    "全件完了後にバナーが閉じるべき"
+  );
+
+  const parsedFinal = panelReloaded.config.parseAndValidateConfig(sharedHub.storageData.annotationsYaml);
+  assertEqual(parsedFinal.pages.length, 3, "既存2ページ＋再移行1ページの計3ページがマージされるべき");
+  const matchedRepaired = panelReloaded.config.findMatchingPage(
+    parsedFinal.pages,
+    "https://example.com/broken"
+  );
+  assertEqual(
+    matchedRepaired && matchedRepaired.name,
+    "移行: https://example.com/broken",
+    "再移行したURL固有ページが共通(.*)より優先してマッチするべき"
+  );
+});
+
+test("sidepanel: レガシー一部失敗後に通知を閉じると既存の新形式YAMLを保持したまま移行完了にできる", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+      "yamlConfig:https://example.com/broken": "rules: not-an-array",
+    },
+  });
+
+  const env = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "https://example.com/",
+  });
+  flushMicrotasks();
+
+  env.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(
+    env.elements["legacy-migration-banner"].className.includes("visible"),
+    true,
+    "一部失敗時はバナーが残るべき"
+  );
+
+  // ユーザーが移行後のYAMLを編集（デバウンス前）してから通知を閉じる
+  const editedYaml = env.elements["yaml-input"].value.replace(
+    "移行されたルールセット",
+    "ユーザー編集ルール"
+  );
+  env.elements["yaml-input"].value = editedYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+
+  env.elements["dismiss-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    env.elements["legacy-migration-banner"].className.includes("visible"),
+    false,
+    "明示的に閉じたらバナーが非表示になるべき"
+  );
+  assertEqual(sharedHub.storageData.legacyMigrationHandled, true, "完了フラグが保存されるべき");
+  assertDeepEqual(sharedHub.storageData.legacyUnmigratedKeys, [], "未移行キー一覧がクリアされるべき");
+  assertEqual(
+    sharedHub.storageData.annotationsYaml,
+    editedYaml,
+    "既定値で上書きされずユーザーの編集済みYAMLが保持されるべき"
+  );
+  assertEqual(
+    sharedHub.storageData["yamlConfig:https://example.com/broken"],
+    "rules: not-an-array",
+    "元の旧設定キーは削除されず保持されるべき"
+  );
+});
+
+test("sidepanel: Apply処理中に同一タブがA→B→A遷移または再読込した場合、最終URLが同じでも古い適用を送信しない", () => {
+  // ケース1: saveYamlImmediate 遅延中に A -> B -> A 遷移
+  let releaseSave = () => {};
+  let blockSave = false;
+  const sentAba = [];
+  const envAba = createSidepanelEnv(jsyaml, sentAba, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetGate: async () => {
+      if (blockSave) {
+        blockSave = false;
+        await new Promise((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  blockSave = true;
+  envAba.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  envAba.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  // A -> B -> A と遷移して最終URLが元の /area に戻る
+  envAba.navigateTab(1, "http://localhost/settings");
+  envAba.navigateTab(1, "http://localhost/area");
+  flushMicrotasks();
+
+  releaseSave();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentAba.length, 0, "A→B→A遷移後は最終URLが同じでも古いApplyを送信しないべき");
+  assertEqual(
+    envAba.elements["error-message"].textContent.includes("再読み込みまたは遷移したため"),
+    true,
+    "遷移キャンセルのエラーメッセージが表示されるべき"
+  );
+
+  // ケース2: tabs.query 遅延中に A -> B -> A 遷移および同一URL再読込
+  for (const mode of ["aba", "reload"]) {
+    let blockQuery = false;
+    let releaseQuery = () => {};
+    const sentMessages = [];
+    const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabStatus: "complete",
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      tabQueryGate: async () => {
+        if (blockQuery) {
+          blockQuery = false;
+          await new Promise((resolve) => {
+            releaseQuery = resolve;
+          });
+        }
+      },
+    });
+    flushMicrotasks();
+
+    blockQuery = true;
+    env.elements["apply-btn"].dispatchEvent("click");
+    flushMicrotasks();
+
+    if (mode === "aba") {
+      env.navigateTab(1, "http://localhost/settings");
+      env.navigateTab(1, "http://localhost/area");
+    } else {
+      env.reloadTab(1, { completeAfter: true });
+    }
+    flushMicrotasks();
+
+    releaseQuery();
+    flushMicrotasks();
+    flushMicrotasks();
+    flushMicrotasks();
+
+    assertEqual(
+      sentMessages.length,
+      0,
+      `tabs.query遅延中の ${mode} 後に最終URLが同じでも古いApplyを送信しないべき`
+    );
+    assertEqual(
+      env.elements["error-message"].textContent.includes("再読み込みまたは遷移したため"),
+      true,
+      `${mode} によるキャンセルメッセージが表示されるべき`
+    );
+  }
+});
+
+test("sidepanel: ルールセット切替の遅延中・再注入中に同一タブがA→B→A遷移・再読込・documentId変化した場合は送信せず、同一documentId時はdocumentId付きで再送する", () => {
+  // 1) 再注入中にリロード (status: loading -> complete) が起きた場合、最終URLが同じでも再送しない
+  const sentReload = [];
+  let attemptReload = 0;
+  let releaseInjectReload = () => {};
+  const envReload = createSidepanelEnv(
+    jsyaml,
+    sentReload,
+    () => {
+      attemptReload += 1;
+      if (attemptReload === 1) {
+        throw new Error("Receiving end does not exist.");
+      }
+      return { ok: true, count: 1, warnings: [] };
+    },
+    {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabStatus: "complete",
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      executeScript: async () => {
+        await new Promise((resolve) => {
+          releaseInjectReload = resolve;
+        });
+        return [{ documentId: "doc-new" }];
+      },
+    }
+  );
+  flushMicrotasks();
+
+  envReload.elements["ruleset-select"].value = "操作手順説明";
+  envReload.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(attemptReload, 1, "初回sendMessageが失敗して再注入待ちであるべき");
+
+  envReload.reloadTab(1, { completeAfter: true });
+  releaseInjectReload();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(attemptReload, 1, "再注入中の再読込後は最終URLが同じでも再送しないべき");
+  assertEqual(
+    envReload.elements["error-message"].textContent.includes("再読み込みまたは遷移したため"),
+    true,
+    "再読込キャンセルのエラーメッセージが表示されるべき"
+  );
+
+  // 2) onUpdated未着でも executeScript の戻り値 documentId が開始時と異なる場合はキャンセルする
+  const sentDocMismatch = [];
+  let attemptDocMismatch = 0;
+  const envDocMismatch = createSidepanelEnv(
+    jsyaml,
+    sentDocMismatch,
+    () => {
+      attemptDocMismatch += 1;
+      if (attemptDocMismatch === 1) {
+        throw new Error("Receiving end does not exist.");
+      }
+      return { ok: true, count: 1, warnings: [] };
+    },
+    {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabDocumentId: "doc-initial",
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      executeScript: async () => [{ documentId: "doc-reloaded" }],
+    }
+  );
+  flushMicrotasks();
+
+  envDocMismatch.elements["ruleset-select"].value = "操作手順説明";
+  envDocMismatch.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(attemptDocMismatch, 1, "documentId不一致時は再送せずキャンセルするべき");
+  assertEqual(
+    envDocMismatch.elements["error-message"].textContent.includes("再読み込みまたは遷移したため"),
+    true,
+    "documentId不一致によるキャンセルエラーが表示されるべき"
+  );
+
+  // 3) 遷移・再読込がなく同一 documentId の再注入なら documentId オプション付きで再送成功する
+  const sentDocOk = [];
+  let attemptDocOk = 0;
+  const envDocOk = createSidepanelEnv(
+    jsyaml,
+    sentDocOk,
+    () => {
+      attemptDocOk += 1;
+      if (attemptDocOk === 1) {
+        throw new Error("Receiving end does not exist.");
+      }
+      return { ok: true, count: 2, warnings: [] };
+    },
+    {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabDocumentId: "doc-same",
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      executeScript: async () => [{ documentId: "doc-same" }],
+    }
+  );
+  flushMicrotasks();
+
+  envDocOk.elements["ruleset-select"].value = "操作手順説明";
+  envDocOk.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(attemptDocOk, 2, "同一documentIdの再注入後は再送が成功するべき");
+  assertDeepEqual(
+    sentDocOk[1].options,
+    { documentId: "doc-same" },
+    "再送時は documentId オプション付きで sendMessage が呼ばれるべき"
+  );
+});
+
+test("multi-window: YAMLが一致していても保存後・送信直前に別パネルが同一URLの選択ルールセットを変更した場合（onChanged未着）は古いルールを適用せず最新選択へ同期する", () => {
+  const threeRulesetsYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "area定義一覧ページ"',
+    '    url_pattern: "http://.*/area"',
+    "    rulesets:",
+    '      - name: "画面構成説明"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "操作手順説明"',
+    "        rules:",
+    '          - selector: "button"',
+    '      - name: "検証用ルール"',
+    "        rules:",
+    '          - selector: "h1"',
+    '  - name: "設定ページ"',
+    '    url_pattern: "http://.*/settings"',
+    "    rulesets:",
+    '      - name: "設定項目"',
+    "        rules:",
+    '          - selector: "input"',
+    '      - name: "詳細項目"',
+    "        rules:",
+    '          - selector: "select"',
+  ].join("\n");
+
+  // ケース1: ルールセット保存レスポンス遅延中（YAML・rev同一、onChanged未着）に別パネルが同URLを別ルールへ上書き
+  const sharedHub1 = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: threeRulesetsYaml,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+  let blockSetRulesetResponse = false;
+  let releaseSetRulesetResponse = () => {};
+  const sentA1 = [];
+  const panelA1 = createSidepanelEnv(jsyaml, sentA1, undefined, {
+    sharedHub: sharedHub1,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockSetRulesetResponse && message && message.type === "STORAGE_SET_SELECTED_RULESET") {
+        blockSetRulesetResponse = false;
+        await new Promise((resolve) => {
+          releaseSetRulesetResponse = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  sharedHub1.setSuppressOnChanged(true);
+  blockSetRulesetResponse = true;
+  panelA1.elements["ruleset-select"].value = "操作手順説明";
+  panelA1.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // 別パネルが同一YAML(rev=1)のまま同URLの選択ルールセットを「検証用ルール」へ変更
+  let resB1 = null;
+  sharedHub1.background
+    .handleStorageMessage({
+      type: "STORAGE_SET_SELECTED_RULESET",
+      urlKey: "http://localhost/area",
+      rulesetName: "検証用ルール",
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+      expectedYaml: threeRulesetsYaml,
+    })
+    .then((r) => {
+      resB1 = r;
+    });
+  flushMicrotasks();
+  assertEqual(resB1 && resB1.ok, true, "別パネルの選択変更は成功しているべき");
+
+  releaseSetRulesetResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA1.length, 0, "保存後に別パネルが同URLの選択を変更したら古いルールをタブへ送信しないべき");
+  assertEqual(
+    panelA1.elements["current-ruleset-name"].textContent,
+    "検証用ルール",
+    "UIは最新の権威選択ルールセットへ同期されるべき"
+  );
+  assertEqual(
+    panelA1.elements["error-message"].textContent.includes("選択中のルールセットが変更されたため"),
+    true,
+    "ルールセット変更による中断メッセージが表示されるべき"
+  );
+  sharedHub1.setSuppressOnChanged(false);
+
+  // ケース2: Applyの再注入中に別パネルが同URLの選択ルールセットを変更（YAML・rev同一、onChanged未着）
+  const sharedHub2 = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: threeRulesetsYaml,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+      selectedRulesets: { "http://localhost/area": "画面構成説明" },
+    },
+  });
+  const sentA2 = [];
+  let attemptA2 = 0;
+  let releaseInjectA2 = () => {};
+  const panelA2 = createSidepanelEnv(
+    jsyaml,
+    sentA2,
+    () => {
+      attemptA2 += 1;
+      if (attemptA2 === 1) {
+        throw new Error("Receiving end does not exist.");
+      }
+      return { ok: true, count: 1, warnings: [] };
+    },
+    {
+      sharedHub: sharedHub2,
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      executeScript: async () => {
+        await new Promise((resolve) => {
+          releaseInjectA2 = resolve;
+        });
+        return [];
+      },
+    }
+  );
+  flushMicrotasks();
+
+  panelA2.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(attemptA2, 1, "初回sendMessageが失敗して再注入待ちであるべき");
+
+  sharedHub2.setSuppressOnChanged(true);
+  let resB2 = null;
+  sharedHub2.background
+    .handleStorageMessage({
+      type: "STORAGE_SET_SELECTED_RULESET",
+      urlKey: "http://localhost/area",
+      rulesetName: "検証用ルール",
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+      expectedYaml: threeRulesetsYaml,
+    })
+    .then((r) => {
+      resB2 = r;
+    });
+  flushMicrotasks();
+  assertEqual(resB2 && resB2.ok, true, "別パネルの選択変更は成功しているべき");
+
+  releaseInjectA2();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(attemptA2, 1, "再注入後の送信直前照合で選択ルールセット不一致を検知し古いルールを再送しないべき");
+  assertEqual(
+    panelA2.elements["current-ruleset-name"].textContent,
+    "検証用ルール",
+    "Apply中断後もUIが最新の選択ルールセットへ同期されるべき"
+  );
+  sharedHub2.setSuppressOnChanged(false);
+
+  // ケース3: 別URL(/settings)の選択ルールセットが変更されただけなら /area の適用は妨げられない
+  const sharedHub3 = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: threeRulesetsYaml,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+  let blockOtherUrlResponse = false;
+  let releaseOtherUrlResponse = () => {};
+  const sentA3 = [];
+  const panelA3 = createSidepanelEnv(jsyaml, sentA3, undefined, {
+    sharedHub: sharedHub3,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockOtherUrlResponse && message && message.type === "STORAGE_SET_SELECTED_RULESET") {
+        blockOtherUrlResponse = false;
+        await new Promise((resolve) => {
+          releaseOtherUrlResponse = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  sharedHub3.setSuppressOnChanged(true);
+  blockOtherUrlResponse = true;
+  panelA3.elements["ruleset-select"].value = "操作手順説明";
+  panelA3.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  sharedHub3.background.handleStorageMessage({
+    type: "STORAGE_SET_SELECTED_RULESET",
+    urlKey: "http://localhost/settings",
+    rulesetName: "詳細項目",
+    expectedGeneration: "initial",
+    expectedRevision: 1,
+    expectedYaml: threeRulesetsYaml,
+  });
+  flushMicrotasks();
+
+  releaseOtherUrlResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sentA3.length, 1, "別URLの選択変更だけなら対象URLのルール適用は成功するべき");
+  assertEqual(sentA3[0].message.rules[0].selector, "button", "選択した操作手順説明が適用されるべき");
+  sharedHub3.setSuppressOnChanged(false);
+});
+
+test("multi-window: リセット復旧レスポンス遅延中に他パネルが更新（onChanged未着）しても保存後の権威状態再読込により古いYAML・revisionへ巻き戻らない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 3,
+      storageGeneration: "initial",
+    },
+  });
+
+  // パネルBは一時的な読込障害でエラー状態に入る
+  sharedHub.setStorageGetError("temporary disk failure");
+  let blockResetResponse = false;
+  let releaseResetResponse = () => {};
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockResetResponse && message && message.type === "STORAGE_RESET_DEFAULT") {
+        blockResetResponse = false;
+        await new Promise((resolve) => {
+          releaseResetResponse = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+  assertEqual(panelB.sidepanel.getStateSnapshot().storageState, "error", "Bは読込エラー状態");
+
+  // ストレージ読込障害が解消された状況でBがリセット復旧を実行（レスポンス遅延＋onChanged抑止）
+  sharedHub.setStorageGetError(null);
+  sharedHub.setSuppressOnChanged(true);
+  blockResetResponse = true;
+  panelB.elements["reset-default-btn"].dispatchEvent("click");
+  panelB.elements["confirm-reset-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  const resetGeneration = sharedHub.storageData.storageGeneration;
+  assertEqual(resetGeneration !== "initial", true, "リセットで新世代IDが発行されているべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 1, "リセット直後はrev=1");
+
+  // Bのリセットレスポンスが遅延している間に、別パネルが新世代のrev=2へカスタムYAMLを保存完了
+  const newerYaml = MULTI_PAGE_YAML.replace("画面構成説明", "リセット後の最新設定");
+  let resA = null;
+  sharedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: newerYaml,
+      expectedGeneration: resetGeneration,
+      expectedRevision: 1,
+      mutationId: "mut-after-reset",
+    })
+    .then((r) => {
+      resA = r;
+    });
+  flushMicrotasks();
+  assertEqual(resA && resA.ok, true, "リセット後の別パネル更新は成功しているべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 2, "ストレージはrev=2へ進んでいるべき");
+
+  // 遅延していたBの古いリセットレスポンス(rev=1, DEFAULT_YAML)を解放
+  releaseResetResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().knownStorageGeneration,
+    resetGeneration,
+    "新世代IDが維持されるべき"
+  );
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().knownYamlRevision,
+    2,
+    "遅延したリセットレスポンスのrev=1へ巻き戻らず権威状態のrev=2になるべき"
+  );
+  assertEqual(
+    panelB.elements["yaml-input"].value,
+    newerYaml,
+    "遅延したリセットレスポンスのDEFAULT_YAMLへ巻き戻らず最新YAMLへ同期されるべき"
+  );
+
+  // 後から遅延していたonChanged（自分自身のrev=1含む）が到着しても巻き戻らない
+  sharedHub.setSuppressOnChanged(false);
+  sharedHub.flushDeferredOnChanged();
+  flushMicrotasks();
+
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().knownYamlRevision,
+    2,
+    "遅延onChanged到着後もrev=2が維持されるべき"
+  );
+  assertEqual(
+    panelB.elements["yaml-input"].value,
+    newerYaml,
+    "遅延onChanged到着後も最新YAMLが維持されるべき"
+  );
+});
+
+test("multi-window: 移行破棄レスポンス遅延中（成功・競合とも）に他パネルが更新（onChanged未着）しても保存後の権威状態再読込により古いYAML・revisionへ巻き戻らない", () => {
+  // ケース1: STORAGE_DISMISS_LEGACY が成功(rev=1)した後、レスポンス遅延中に他パネルがrev=2へ更新
+  const sharedHub1 = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+  let blockDismiss1 = false;
+  let releaseDismiss1 = () => {};
+  const panelA1 = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub: sharedHub1,
+    tabId: 1,
+    tabUrl: "https://example.com/a",
+    runtimeResponseGate: async (message) => {
+      if (blockDismiss1 && message && message.type === "STORAGE_DISMISS_LEGACY") {
+        blockDismiss1 = false;
+        await new Promise((resolve) => {
+          releaseDismiss1 = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  sharedHub1.setSuppressOnChanged(true);
+  blockDismiss1 = true;
+  panelA1.elements["dismiss-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sharedHub1.storageData.yamlRevision, 1, "移行破棄直後はrev=1");
+
+  const newerYaml1 = MULTI_PAGE_YAML.replace("画面構成説明", "移行破棄後の最新設定");
+  let resB1 = null;
+  sharedHub1.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: newerYaml1,
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+      mutationId: "mut-after-dismiss",
+    })
+    .then((r) => {
+      resB1 = r;
+    });
+  flushMicrotasks();
+  assertEqual(resB1 && resB1.ok, true, "別パネルのrev=2更新は成功しているべき");
+
+  releaseDismiss1();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    panelA1.sidepanel.getStateSnapshot().knownYamlRevision,
+    2,
+    "移行破棄の遅延レスポンス(rev=1)へ巻き戻らず権威状態のrev=2になるべき"
+  );
+  assertEqual(
+    panelA1.elements["yaml-input"].value,
+    newerYaml1,
+    "移行破棄の遅延レスポンス(DEFAULT_YAML)へ巻き戻らず最新YAMLになるべき"
+  );
+  assertEqual(
+    panelA1.elements["legacy-migration-banner"].className.includes("visible"),
+    false,
+    "移行バナーは閉じているべき"
+  );
+
+  sharedHub1.setSuppressOnChanged(false);
+  sharedHub1.flushDeferredOnChanged();
+  flushMicrotasks();
+  assertEqual(panelA1.sidepanel.getStateSnapshot().knownYamlRevision, 2, "遅延onChanged後もrev=2維持");
+  assertEqual(panelA1.elements["yaml-input"].value, newerYaml1, "遅延onChanged後も最新YAML維持");
+
+  // ケース2: STORAGE_DISMISS_LEGACY が REVISION_CONFLICT(rev=1) を返し、その遅延中にさらにrev=2へ進んだ場合
+  const sharedHub2 = createSharedStorageHub({
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+  let blockDismiss2 = false;
+  let releaseDismiss2 = () => {};
+  const panelA2 = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub: sharedHub2,
+    tabId: 1,
+    tabUrl: "https://example.com/a",
+    runtimeResponseGate: async (message) => {
+      if (blockDismiss2 && message && message.type === "STORAGE_DISMISS_LEGACY") {
+        blockDismiss2 = false;
+        await new Promise((resolve) => {
+          releaseDismiss2 = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  sharedHub2.setSuppressOnChanged(true);
+  // 先に別パネルが移行完了してrev=1を作成
+  const yamlRev1 = MULTI_PAGE_YAML.replace("画面構成説明", "先着移行rev1");
+  sharedHub2.background.handleStorageMessage({
+    type: "STORAGE_UPDATE_YAML",
+    yaml: yamlRev1,
+    expectedGeneration: "initial",
+    expectedRevision: 0,
+    markLegacyHandled: true,
+    mutationId: "mut-rev1",
+  });
+  flushMicrotasks();
+
+  // パネルA2はrev=0のまま移行破棄を実行 -> REVISION_CONFLICT(state: rev=1)が返るが遅延させる
+  blockDismiss2 = true;
+  panelA2.elements["dismiss-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // 競合レスポンス遅延中にさらに別パネルがrev=2へ更新
+  const yamlRev2 = MULTI_PAGE_YAML.replace("画面構成説明", "最新rev2");
+  sharedHub2.background.handleStorageMessage({
+    type: "STORAGE_UPDATE_YAML",
+    yaml: yamlRev2,
+    expectedGeneration: "initial",
+    expectedRevision: 1,
+    mutationId: "mut-rev2",
+  });
+  flushMicrotasks();
+
+  releaseDismiss2();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(
+    panelA2.sidepanel.getStateSnapshot().knownYamlRevision,
+    2,
+    "競合レスポンスの古いrev=1へ巻き戻らず権威状態のrev=2になるべき"
+  );
+  assertEqual(
+    panelA2.elements["yaml-input"].value,
+    yamlRev2,
+    "競合レスポンスの古いYAMLへ巻き戻らず最新rev=2のYAMLになるべき"
+  );
+  sharedHub2.setSuppressOnChanged(false);
+});
+
+test("sidepanel: 待機中の同一URL再読込後はcurrentTabDocumentIdが更新され次回Applyが成功し、実行中の再読込だけキャンセルされる", () => {
+  // パターン1: onUpdated の loading / complete に新 documentId が載るケース
+  const sent1 = [];
+  const env1 = createSidepanelEnv(jsyaml, sent1, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    tabStatus: "complete",
+    tabDocumentId: "doc-1",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  // 待機中に同一URLでリロード（doc-1 -> doc-2）
+  env1.reloadTab(1, { completeAfter: true, documentId: "doc-2" });
+  flushMicrotasks();
+
+  // リロード完了後の次回Applyは誤ってキャンセルされず正常に送信されるべき
+  env1.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sent1.length, 1, "待機中の同一URL再読込後の次回Applyは成功するべき");
+  assertDeepEqual(
+    sent1[0].options,
+    { documentId: "doc-2" },
+    "更新された新documentId(doc-2)で送信されるべき"
+  );
+
+  // パターン2: onUpdated に documentId が載らないケース（loading/complete では未定義、tabs.query で新 documentId 返却）
+  const sent2 = [];
+  const env2 = createSidepanelEnv(jsyaml, sent2, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    tabStatus: "complete",
+    tabDocumentId: "doc-a",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  env2.tabEvents.onUpdated.fire(1, { status: "loading" }, { id: 1, url: "http://localhost/area", status: "loading" });
+  env2.setTabUrl("http://localhost/area", 1, { status: "complete", documentId: "doc-b" });
+  env2.tabEvents.onUpdated.fire(1, { status: "complete" }, { id: 1, url: "http://localhost/area", status: "complete" });
+  flushMicrotasks();
+
+  env2.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sent2.length, 1, "onUpdatedにdocumentIdが無くても待機中再読込後の次回Applyは成功するべき");
+  assertDeepEqual(
+    sent2[0].options,
+    { documentId: "doc-b" },
+    "再取得した新documentId(doc-b)で送信されるべき"
+  );
+
+  // パターン3: 実行中（tabs.query遅延中）の再読込だけキャンセルされ、その直後の再Applyは成功する
+  let blockQuery3 = false;
+  let releaseQuery3 = () => {};
+  const sent3 = [];
+  const env3 = createSidepanelEnv(jsyaml, sent3, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    tabStatus: "complete",
+    tabDocumentId: "doc-10",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    tabQueryGate: async () => {
+      if (blockQuery3) {
+        blockQuery3 = false;
+        await new Promise((resolve) => {
+          releaseQuery3 = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+
+  blockQuery3 = true;
+  env3.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  // Apply実行中に同一URLでリロード（doc-10 -> doc-11）
+  env3.reloadTab(1, { completeAfter: true, documentId: "doc-11" });
+  flushMicrotasks();
+
+  releaseQuery3();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sent3.length, 0, "実行中の同一URL再読込では実行中Applyがキャンセルされるべき");
+  assertEqual(
+    env3.elements["error-message"].textContent.includes("再読み込みまたは遷移したため"),
+    true,
+    "実行中Applyのキャンセルエラーが表示されるべき"
+  );
+
+  // キャンセル後の次のApplyは新documentId(doc-11)で成功するべき
+  env3.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sent3.length, 1, "実行中キャンセル後の次回Applyは成功するべき");
+  assertDeepEqual(
+    sent3[0].options,
+    { documentId: "doc-11" },
+    "次回Applyは最新のdoc-11で送信されるべき"
+  );
+});
+
+test("multi-window: リセット復旧後の権威読込に失敗した場合は旧レスポンスを採用せずStorage Error状態を維持し再試行を要求する", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 3,
+      storageGeneration: "initial",
+    },
+  });
+
+  // パネルBは読込障害でエラー状態に入る
+  sharedHub.setStorageGetError("persistent disk read failure");
+  let blockResetResponse = false;
+  let releaseResetResponse = () => {};
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+    runtimeResponseGate: async (message) => {
+      if (blockResetResponse && message && message.type === "STORAGE_RESET_DEFAULT") {
+        blockResetResponse = false;
+        await new Promise((resolve) => {
+          releaseResetResponse = resolve;
+        });
+      }
+    },
+  });
+  flushMicrotasks();
+  assertEqual(panelB.sidepanel.getStateSnapshot().storageState, "error", "初期状態はerror");
+
+  // 読込障害が続く状態でリセット確定（onChanged未着＋レスポンス遅延中に他パネルが更新した状況も再現）
+  sharedHub.setSuppressOnChanged(true);
+  blockResetResponse = true;
+  panelB.elements["reset-default-btn"].dispatchEvent("click");
+  panelB.elements["confirm-reset-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  const resetGeneration = sharedHub.storageData.storageGeneration;
+  // 別経路でストレージがさらに新設定へ進んだ後に、パネルBの権威読込が依然失敗する状況を作る
+  const newerYaml = MULTI_PAGE_YAML.replace("画面構成説明", "復旧検証失敗中の最新設定");
+  sharedHub.storageData.annotationsYaml = newerYaml;
+  sharedHub.storageData.yamlRevision = 2;
+
+  releaseResetResponse();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  // 検証失敗時はresponse.state(DEFAULT_YAML, rev=1)を採用せずStorage Error状態を維持するべき
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().storageState,
+    "error",
+    "reset後の権威読込失敗時はStorage Error状態を維持するべき"
+  );
+  assertEqual(panelB.elements["yaml-input"].disabled, true, "エディタは無効のまま維持するべき");
+  assertEqual(panelB.elements["apply-btn"].disabled, true, "適用ボタンは無効のまま維持するべき");
+  assertEqual(panelB.elements["yaml-input"].value, "", "古いDEFAULT_YAMLをエディタへ反映しないべき");
+  assertEqual(
+    panelB.elements["storage-recovery-banner"].className.includes("visible"),
+    true,
+    "復旧バナーを表示したまま維持するべき"
+  );
+  assertEqual(
+    panelB.elements["error-message"].textContent.includes("再試行"),
+    true,
+    "再試行を要求するエラーメッセージが表示されるべき"
+  );
+
+  // 読込障害が解消した後に「再読み込み」を押すと最新の権威状態へ安全に復帰できる
+  sharedHub.setStorageGetError(null);
+  sharedHub.setSuppressOnChanged(false);
+  panelB.elements["retry-load-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(panelB.sidepanel.getStateSnapshot().storageState, "ready", "再読み込み成功後はreadyに復帰するべき");
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().knownStorageGeneration,
+    resetGeneration,
+    "新世代IDが同期されるべき"
+  );
+  assertEqual(
+    panelB.sidepanel.getStateSnapshot().knownYamlRevision,
+    2,
+    "最新権威状態のrev=2が同期されるべき"
+  );
+  assertEqual(
+    panelB.elements["yaml-input"].value,
+    newerYaml,
+    "最新権威状態のYAMLへ復帰するべき"
+  );
+});
+
+test("sidepanel: tabs.TabにdocumentIdがない実Chrome構成でもwebNavigation.getFrame/onCommitted経由で注入・送信の両方をmain-frame documentIdへ限定する", () => {
+  // 1) 再注入時に executeScript の target.documentIds と tabs.sendMessage の options.documentId の両方が限定される
+  const sent1 = [];
+  const injectTargets = [];
+  let attempt1 = 0;
+  const env1 = createSidepanelEnv(
+    jsyaml,
+    sent1,
+    () => {
+      attempt1 += 1;
+      if (attempt1 === 1) {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      }
+      return { ok: true, count: 2, warnings: [] };
+    },
+    {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabStatus: "complete",
+      tabDocumentId: "doc-main-1",
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      executeScript: async (details) => {
+        injectTargets.push(details.target);
+        return [{ frameId: 0, documentId: "doc-main-1", result: null }];
+      },
+    }
+  );
+  flushMicrotasks();
+
+  env1.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sent1.length, 2, "初回送信＋再注入後再送の2回呼ばれるべき");
+  assertDeepEqual(
+    sent1[0].options,
+    { documentId: "doc-main-1" },
+    "初回tabs.sendMessageもmain-frame documentIdへ限定されるべき"
+  );
+  assertEqual(injectTargets.length, 1, "content.js再注入が1回呼ばれるべき");
+  assertDeepEqual(
+    injectTargets[0],
+    { tabId: 1, documentIds: ["doc-main-1"] },
+    "scripting.executeScriptの注入対象もdocumentIdsで限定されるべき"
+  );
+  assertDeepEqual(
+    sent1[1].options,
+    { documentId: "doc-main-1" },
+    "再注入後のtabs.sendMessageもmain-frame documentIdへ限定されるべき"
+  );
+
+  // 2) onCommitted/onUpdated未着のまま同一URLで新documentへ切り替わった場合、getFrame検証とdocumentIds限定により新documentへ注入・送信しない
+  const sent2 = [];
+  let injectCalled2 = false;
+  let blockSave2 = false;
+  let releaseSave2 = () => {};
+  const env2 = createSidepanelEnv(
+    jsyaml,
+    sent2,
+    undefined,
+    {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabStatus: "complete",
+      tabDocumentId: "doc-old",
+      enforceDocumentId: true,
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      storageSetGate: async () => {
+        if (blockSave2) {
+          blockSave2 = false;
+          await new Promise((resolve) => {
+            releaseSave2 = resolve;
+          });
+        }
+      },
+      executeScript: async (details) => {
+        injectCalled2 = true;
+        if (details.target.documentIds && !details.target.documentIds.includes(env2.getTabDocumentId(1))) {
+          throw new Error(`No document with id: ${details.target.documentIds[0]}`);
+        }
+        return [{ frameId: 0, documentId: env2.getTabDocumentId(1) }];
+      },
+    }
+  );
+  flushMicrotasks();
+
+  blockSave2 = true;
+  env2.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env2.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  // イベント発火なしで同一URLの新ドキュメントへ置き換わる
+  env2.reloadTab(1, { fireEvent: false, completeAfter: true, documentId: "doc-new" });
+  releaseSave2();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sent2.length, 0, "イベント未着でもwebNavigation.getFrameのdocumentId不一致で送信をキャンセルするべき");
+  assertEqual(injectCalled2, false, "新ドキュメントへcontent.jsを注入しないべき");
+  assertEqual(
+    env2.elements["error-message"].textContent.includes("再読み込みまたは遷移したため"),
+    true,
+    "キャンセルエラーが表示されるべき"
+  );
+
+  // 3) 送信直前の極小レースで初回sendMessage後にdocumentが切り替わっても、executeScriptのdocumentIds限定エラーで新documentへ注入せずキャンセルする
+  const sent3 = [];
+  let injectAttempts3 = 0;
+  const env3 = createSidepanelEnv(
+    jsyaml,
+    sent3,
+    () => {
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    },
+    {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabStatus: "complete",
+      tabDocumentId: "doc-race-1",
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      beforeTabSendMessage: async () => {
+        // 初回sendMessage送信後に別ドキュメントへ切り替わり（beforeInject検証をすり抜けてexecuteScriptまで到達するケースを模倣）
+        env3.reloadTab(1, { fireEvent: false, completeAfter: true, documentId: "doc-race-2" });
+      },
+      getFrame: async () => ({
+        // getFrameも遅延してまだ古いdoc-race-1を返したと仮定しても、Chrome側のexecuteScript(documentIds)が拒否する
+        tabId: 1,
+        frameId: 0,
+        url: "http://localhost/area",
+        documentId: "doc-race-1",
+      }),
+      executeScript: async (details) => {
+        injectAttempts3 += 1;
+        assertDeepEqual(
+          details.target,
+          { tabId: 1, documentIds: ["doc-race-1"] },
+          "注入ターゲットは開始時のdoc-race-1に限定されるべき"
+        );
+        throw new Error("No document with id: doc-race-1");
+      },
+    }
+  );
+  flushMicrotasks();
+
+  env3.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(injectAttempts3, 1, "doc-race-1限定でのみ注入が試行されるべき");
+  assertEqual(sent3.length, 1, "再注入が拒否されたため再送は行われないべき");
+  assertEqual(
+    env3.elements["error-message"].textContent.includes("再読み込みまたは遷移したため"),
+    true,
+    "document不在エラーがキャンセルエラーとして扱われるべき"
+  );
+});
+
+test("sidepanel: webNavigation不在環境ではscripting probeからmain-frame documentIdとtokenを取得し注入・送信を限定する", () => {
+  const sent = [];
+  const execCalls = [];
+  let sendCount = 0;
+  const env = createSidepanelEnv(
+    jsyaml,
+    sent,
+    () => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      }
+      return { ok: true, count: 1, warnings: [] };
+    },
+    {
+      tabId: 1,
+      tabUrl: "http://localhost/area",
+      tabStatus: "complete",
+      tabDocumentId: "doc-probe-1",
+      disableWebNavigation: true,
+      storageData: { annotationsYaml: MULTI_PAGE_YAML },
+      executeScript: async (details) => {
+        execCalls.push(details);
+        if (typeof details.func === "function") {
+          return [
+            {
+              frameId: 0,
+              documentId: env.getTabDocumentId(1),
+              result: {
+                url: "http://localhost/area",
+                documentToken: `tok-${env.getTabDocumentId(1)}`,
+              },
+            },
+          ];
+        }
+        return [{ frameId: 0, documentId: env.getTabDocumentId(1), result: null }];
+      },
+    }
+  );
+  flushMicrotasks();
+
+  // 起動時にはscripting probeを勝手に走らせない
+  assertEqual(execCalls.length, 0, "起動時に無断でscripting probeを実行しないべき");
+
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  const probeCall = execCalls.find((c) => typeof c.func === "function");
+  const injectCall = execCalls.find((c) => Array.isArray(c.files));
+  assertEqual(Boolean(probeCall), true, "webNavigation不在時はscripting probeが実行されるべき");
+  assertDeepEqual(
+    probeCall.target,
+    { tabId: 1, frameIds: [0] },
+    "probeはmain-frame (frameIds: [0]) を対象にするべき"
+  );
+  assertEqual(Boolean(injectCall), true, "再注入が実行されるべき");
+  assertDeepEqual(
+    injectCall.target,
+    { tabId: 1, documentIds: ["doc-probe-1"] },
+    "probeで得たdocumentIdで注入対象が限定されるべき"
+  );
+  assertDeepEqual(
+    sent[0].options,
+    { documentId: "doc-probe-1" },
+    "初回sendMessageもprobeで得たdocumentIdへ限定されるべき"
+  );
+  assertEqual(
+    sent[0].message.expectedDocumentToken,
+    "tok-doc-probe-1",
+    "probeで得たdocumentTokenもメッセージへ付与されるべき"
+  );
+  assertDeepEqual(
+    sent[1].options,
+    { documentId: "doc-probe-1" },
+    "再注入後のsendMessageもprobeで得たdocumentIdへ限定されるべき"
+  );
+});
+
+test("content: expectedUrlが一致してもexpectedDocumentTokenが不一致ならAPPLY/CLEARともDOCUMENT_CHANGEDで拒否する", () => {
+  const elements = [new MockElement("a", { id: "a1", selectors: ["a"] })];
+  const contentEnv = createContentEnv(elements, { href: "http://localhost/area" });
+  const actualToken = contentEnv.window.__webpageAnnotatorDocumentToken;
+  assertEqual(typeof actualToken === "string" && actualToken.length > 0, true, "documentTokenが生成されるべき");
+
+  const applyMismatch = contentEnv.dispatchMessage({
+    type: "APPLY_ANNOTATIONS",
+    expectedUrl: "http://localhost/area",
+    expectedDocumentToken: "different-document-token",
+    rules: [{ selector: "a", color: "#FF3B30", padding: 0 }],
+    startNumber: 1,
+    numberingMode: "global",
+    rounded: false,
+  });
+  assertEqual(applyMismatch.ok, false, "token不一致のApplyは拒否されるべき");
+  assertEqual(applyMismatch.code, "DOCUMENT_CHANGED", "codeはDOCUMENT_CHANGEDであるべき");
+  assertEqual(
+    contentEnv.document.getElementById("__webpage-annotator-overlay-root"),
+    null,
+    "オーバーレイは描画されないべき"
+  );
+
+  // 正しいtokenなら描画成功する
+  const applyOk = contentEnv.dispatchMessage({
+    type: "APPLY_ANNOTATIONS",
+    expectedUrl: "http://localhost/area",
+    expectedDocumentToken: actualToken,
+    rules: [{ selector: "a", color: "#FF3B30", padding: 0 }],
+    startNumber: 1,
+    numberingMode: "global",
+    rounded: false,
+  });
+  assertEqual(applyOk.ok, true, "token一致のApplyは成功するべき");
+
+  // 別tokenのCLEARは既存オーバーレイを消さず拒否する
+  const clearMismatch = contentEnv.dispatchMessage({
+    type: "CLEAR_ANNOTATIONS",
+    expectedUrl: "http://localhost/area",
+    expectedDocumentToken: "different-document-token",
+  });
+  assertEqual(clearMismatch.ok, false, "token不一致のClearは拒否されるべき");
+  assertEqual(clearMismatch.code, "DOCUMENT_CHANGED", "ClearのcodeもDOCUMENT_CHANGEDであるべき");
+  assertEqual(
+    Boolean(contentEnv.document.getElementById("__webpage-annotator-overlay-root")),
+    true,
+    "token不一致のClearでは既存オーバーレイが消されないべき"
+  );
+});
+
+test("background/fallback: STORAGE_UPDATE_YAML はCAS一致・不一致を問わずリビジョン比較前に不正YAMLをINVALID_YAMLで拒否し保存しない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 3,
+      storageGeneration: "gen-1",
+    },
+  });
+
+  const invalidCases = [
+    ["空文字", ""],
+    ["空白のみ", "   \n\t  "],
+    ["構文エラー", 'version: "1.0"\npages: ['],
+    ["version不正", 'version: "2.0"\npages: []'],
+    ["pages空配列", 'version: "1.0"\npages: []'],
+    [
+      "rules空配列",
+      'version: "1.0"\npages:\n  - name: "p"\n    url_pattern: ".*"\n    rulesets:\n      - name: "r"\n        rules: []',
+    ],
+  ];
+
+  // 1) background: CAS一致時でも不正YAMLを拒否し保存しない
+  for (const [label, invalidYaml] of invalidCases) {
+    let res = null;
+    sharedHub.background
+      .handleStorageMessage({
+        type: "STORAGE_UPDATE_YAML",
+        yaml: invalidYaml,
+        expectedGeneration: "gen-1",
+        expectedRevision: 3,
+        mutationId: `mut-update-match-${label}`,
+      })
+      .then((r) => {
+        res = r;
+      });
+    flushMicrotasks();
+    assertEqual(res && res.ok, false, `CAS一致時でも ${label} は拒否されるべき`);
+    assertEqual(res && res.code, "INVALID_YAML", `CAS一致時の ${label} は INVALID_YAML であるべき`);
+  }
+
+  // 2) background: CAS不一致時でも REVISION_CONFLICT より先に INVALID_YAML を返す
+  for (const [label, invalidYaml] of invalidCases) {
+    let res = null;
+    sharedHub.background
+      .handleStorageMessage({
+        type: "STORAGE_UPDATE_YAML",
+        yaml: invalidYaml,
+        expectedGeneration: "stale-gen",
+        expectedRevision: 1,
+        mutationId: `mut-update-stale-${label}`,
+      })
+      .then((r) => {
+        res = r;
+      });
+    flushMicrotasks();
+    assertEqual(res && res.ok, false, `CAS不一致時でも ${label} は拒否されるべき`);
+    assertEqual(
+      res && res.code,
+      "INVALID_YAML",
+      `CAS不一致時の ${label} は REVISION_CONFLICT より先に INVALID_YAML であるべき`
+    );
+  }
+
+  assertEqual(sharedHub.storageSets.length, 0, "不正YAMLでは一度もストレージへ書き込まないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効な保存済みYAMLが維持されるべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "リビジョンも3のまま維持されるべき");
+
+  // 3) importScriptsなし環境でも同様に拒否する
+  const noImportHub = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 2,
+      storageGeneration: "gen-no-import",
+    },
+  });
+  let noImportRes = null;
+  noImportHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: "   ",
+      expectedGeneration: "stale-gen",
+      expectedRevision: 0,
+    })
+    .then((r) => {
+      noImportRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(noImportRes && noImportRes.ok, false, "importScriptsなし環境でも空YAMLを拒否するべき");
+  assertEqual(noImportRes && noImportRes.code, "INVALID_YAML", "REVISION_CONFLICTより先にINVALID_YAMLを返すべき");
+
+  // 4) sidepanel の直接ストレージフォールバック経路でも CAS一致・不一致ともリビジョン比較前に INVALID_YAML を返す
+  const directEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    useDirectStorageFallback: true,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 3,
+      storageGeneration: "gen-direct",
+    },
+  });
+  flushMicrotasks();
+
+  let fbMatchRes = null;
+  directEnv.sidepanel
+    .executeLocalStorageFallback({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: 'version: "1.0"\nnot-pages: true',
+      expectedGeneration: "gen-direct",
+      expectedRevision: 3,
+    })
+    .then((r) => {
+      fbMatchRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(fbMatchRes && fbMatchRes.ok, false, "フォールバック経路でもCAS一致時の不正YAMLを拒否するべき");
+  assertEqual(fbMatchRes && fbMatchRes.code, "INVALID_YAML", "フォールバック経路でもINVALID_YAMLを返すべき");
+
+  let fbStaleRes = null;
+  directEnv.sidepanel
+    .executeLocalStorageFallback({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: "",
+      expectedGeneration: "other-gen",
+      expectedRevision: 0,
+    })
+    .then((r) => {
+      fbStaleRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(fbStaleRes && fbStaleRes.ok, false, "フォールバック経路でもCAS不一致時の空YAMLを拒否するべき");
+  assertEqual(
+    fbStaleRes && fbStaleRes.code,
+    "INVALID_YAML",
+    "フォールバック経路でもREVISION_CONFLICTより先にINVALID_YAMLを返すべき"
+  );
+  assertEqual(directEnv.storageSets.length, 0, "フォールバック経路でもストレージへ一切書き込まないべき");
+  assertEqual(directEnv.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効なYAMLが保護されるべき");
+});
+
+test("config/sidepanel: 既存catch-allページ(url_pattern: '.*')がある状態で共通旧設定(yamlConfig)を再移行すると既存catch-allへ統合され到達可能になる", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const existingYamlWithCatchAll = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "管理画面"',
+    '    url_pattern: "https://example\\\\.com/admin"',
+    "    rulesets:",
+    '      - name: "管理ルール"',
+    "        rules:",
+    '          - selector: ".admin"',
+    '  - name: "既存共通設定"',
+    '    url_pattern: ".*"',
+    "    startNumber: 10",
+    '    numberingMode: "global"',
+    "    rounded: true",
+    "    rulesets:",
+    '      - name: "既存共通ルール"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "移行された共通ルールセット"',
+    "        rules:",
+    '          - selector: "span"',
+  ].join("\n");
+
+  const migrated = config.migrateLegacyConfigs(
+    [
+      {
+        key: "yamlConfig:https://example.com/only",
+        url: "https://example.com/only",
+        yaml: 'rules:\n  - selector: "button"\n    color: "#007AFF"\n',
+      },
+      {
+        key: "yamlConfig",
+        url: null,
+        yaml: [
+          "startNumber: 1",
+          'numberingMode: "perRule"',
+          "rounded: false",
+          "rules:",
+          '  - selector: "h1"',
+          '    color: "#34C759"',
+        ].join("\n"),
+      },
+    ],
+    { existingYaml: existingYamlWithCatchAll }
+  );
+
+  const parsed = config.parseAndValidateConfig(migrated.yamlText);
+  const catchAllPages = parsed.pages.filter((p) => p.urlPattern === ".*");
+  assertEqual(catchAllPages.length, 1, "catch-allページが重複生成されず既存catch-allへ統合されるべき");
+
+  // 1) URL固有の新規移行ページは catch-all より前で優先マッチする
+  const matchedSpecific = config.findMatchingPage(parsed.pages, "https://example.com/only");
+  assertEqual(
+    matchedSpecific && matchedSpecific.name,
+    "移行: https://example.com/only",
+    "URL固有の移行ページがcatch-allより優先マッチするべき"
+  );
+
+  // 2) 任意URLでは統合されたcatch-allページがマッチし、既存・移行両方の共通ルールセットに到達できる
+  const matchedCommon = config.findMatchingPage(parsed.pages, "https://any-other.example.com/page");
+  assertEqual(matchedCommon && matchedCommon.name, "既存共通設定", "統合先catch-allページがマッチするべき");
+  assertDeepEqual(
+    matchedCommon.rulesets.map((rs) => rs.name),
+    ["既存共通ルール", "移行された共通ルールセット", "移行された共通ルールセット (2)"],
+    "既存ルールセットと重複回避した移行共通ルールセットがすべて到達可能であるべき"
+  );
+
+  const migratedCommonRs = matchedCommon.rulesets.find(
+    (rs) => rs.name === "移行された共通ルールセット (2)"
+  );
+  assertEqual(migratedCommonRs.startNumber, 1, "移行共通ルールセットのstartNumberが既存ページ設定に上書きされないべき");
+  assertEqual(migratedCommonRs.numberingMode, "perRule", "移行共通ルールセットのnumberingModeが保持されるべき");
+  assertEqual(migratedCommonRs.rounded, false, "移行共通ルールセットのroundedが保持されるべき");
+  assertEqual(migratedCommonRs.rules[0].selector, "h1", "移行共通ルールセットのselectorが保持されるべき");
+
+  // 3) sidepanel 経由の部分再移行でもUIドロップダウンから移行共通ルールセットを選択・適用できる
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: config.DEFAULT_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+      legacyMigrationHandled: false,
+      legacyUnmigratedKeys: ["yamlConfig"],
+      yamlConfig: 'rules:\n  - selector: "h2"\n    color: "#FF9500"\n',
+    },
+  });
+  const sent = [];
+  const env = createSidepanelEnv(jsyaml, sent, undefined, {
+    sharedHub,
+    tabId: 1,
+    tabUrl: "https://unmatched.example.org/docs",
+  });
+  flushMicrotasks();
+
+  env.elements["migrate-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageData.legacyMigrationHandled, true, "再移行完了になるべき");
+  const selectOptions = env.elements["ruleset-select"].children.map((opt) => opt.value);
+  assertEqual(
+    selectOptions.includes("移行された共通ルールセット"),
+    true,
+    "ドロップダウンに移行された共通ルールセットが表示され到達可能になるべき"
+  );
+
+  env.elements["ruleset-select"].value = "移行された共通ルールセット";
+  env.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sent.length, 1, "移行された共通ルールセットを選択・適用できるべき");
+  assertEqual(sent[0].message.rules[0].selector, "h2", "移行された共通ルールセットのルールが適用されるべき");
+});
+
+test("background: 検証環境不足(config.jsまたはjs-yaml欠落)時は非空YAMLでもfail-openせずSTORAGE_ERRORで全保存経路を拒否する", () => {
+  const hubNoModules = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 4,
+      storageGeneration: "gen-fail-closed",
+    },
+  });
+
+  const requests = [
+    [
+      "STORAGE_UPDATE_YAML(不正YAML)",
+      {
+        type: "STORAGE_UPDATE_YAML",
+        yaml: 'version: "2.0"\npages: []',
+        expectedGeneration: "gen-fail-closed",
+        expectedRevision: 4,
+      },
+    ],
+    [
+      "STORAGE_UPDATE_YAML(非空YAML)",
+      {
+        type: "STORAGE_UPDATE_YAML",
+        yaml: MULTI_PAGE_YAML,
+        expectedGeneration: "gen-fail-closed",
+        expectedRevision: 4,
+      },
+    ],
+    [
+      "STORAGE_FORCE_OVERWRITE_YAML(不正YAML)",
+      {
+        type: "STORAGE_FORCE_OVERWRITE_YAML",
+        yaml: "pages: [",
+      },
+    ],
+    [
+      "STORAGE_RESET_DEFAULT(非空YAML)",
+      {
+        type: "STORAGE_RESET_DEFAULT",
+        yaml: MULTI_PAGE_YAML,
+        markLegacyHandled: true,
+      },
+    ],
+    [
+      "STORAGE_DISMISS_LEGACY(非空YAML)",
+      {
+        type: "STORAGE_DISMISS_LEGACY",
+        defaultYaml: MULTI_PAGE_YAML,
+        expectedGeneration: "gen-fail-closed",
+        expectedRevision: 4,
+      },
+    ],
+  ];
+
+  for (const [label, msg] of requests) {
+    let res = null;
+    hubNoModules.background.handleStorageMessage(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.ok, false, `${label}: 検証不能時はfail-openせず拒否されるべき`);
+    assertEqual(res && res.code, "STORAGE_ERROR", `${label}: codeはSTORAGE_ERRORであるべき`);
+  }
+
+  assertEqual(hubNoModules.storageSets.length, 0, "検証不能時は一度もストレージへ書き込まないべき");
+  assertEqual(hubNoModules.storageData.annotationsYaml, MULTI_PAGE_YAML, "既存YAMLが保護されるべき");
+  assertEqual(hubNoModules.storageData.yamlRevision, 4, "既存リビジョンが保護されるべき");
+
+  // jsyaml のみ存在し config.js が欠落した不完全環境でも fail-open しないことを直接確認
+  const partialGlobal = { jsyaml };
+  const bgSource = readTextFile("background.js");
+  const partialSets = [];
+  const partialChrome = {
+    storage: {
+      local: {
+        get: async () => ({
+          annotationsYaml: MULTI_PAGE_YAML,
+          yamlRevision: 1,
+          storageGeneration: "gen-partial",
+        }),
+        set: async (items) => {
+          partialSets.push(items);
+        },
+      },
+    },
+    runtime: {
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: { addListener: () => {} },
+    },
+  };
+  new Function("chrome", "globalThis", bgSource)(partialChrome, partialGlobal);
+  let partialRes = null;
+  partialGlobal.__webpageAnnotatorBackground
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: 'version: "1.0"\npages:\n  - name: "bad"\n    url_pattern: "["\n    rulesets: []',
+      expectedGeneration: "gen-partial",
+      expectedRevision: 1,
+    })
+    .then((r) => {
+      partialRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(partialRes && partialRes.ok, false, "config.js欠落時はjsyamlのみでも拒否されるべき");
+  assertEqual(partialRes && partialRes.code, "STORAGE_ERROR", "config.js欠落時はSTORAGE_ERRORを返すべき");
+  assertEqual(partialSets.length, 0, "config.js欠落時はストレージへ書き込まないべき");
+});
+
+test("background/fallback: STORAGE_RESET_DEFAULT と STORAGE_DISMISS_LEGACY でもスキーマ検証を行い不正YAMLを保存させない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 3,
+      storageGeneration: "gen-1",
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+
+  const invalidYamls = [
+    ["空文字", ""],
+    ["空白のみ", "   \n  "],
+    ["構文エラー", 'version: "1.0"\npages: ['],
+    ["スキーマ不正", 'version: "2.0"\npages: []'],
+    [
+      "不正な正規表現",
+      'version: "1.0"\npages:\n  - name: "p"\n    url_pattern: "["\n    rulesets:\n      - name: "r"\n        rules:\n          - selector: "a"',
+    ],
+  ];
+
+  // 1) background: STORAGE_RESET_DEFAULT
+  for (const [label, invalidYaml] of invalidYamls) {
+    let res = null;
+    sharedHub.background
+      .handleStorageMessage({
+        type: "STORAGE_RESET_DEFAULT",
+        yaml: invalidYaml,
+        markLegacyHandled: true,
+      })
+      .then((r) => {
+        res = r;
+      });
+    flushMicrotasks();
+    assertEqual(res && res.ok, false, `STORAGE_RESET_DEFAULT(${label}) は拒否されるべき`);
+    assertEqual(res && res.code, "INVALID_YAML", `STORAGE_RESET_DEFAULT(${label}) は INVALID_YAML であるべき`);
+  }
+
+  // 2) background: STORAGE_DISMISS_LEGACY (CAS一致・CAS不一致ともリビジョン比較前に検証)
+  for (const [label, invalidYaml] of invalidYamls) {
+    let resMatch = null;
+    sharedHub.background
+      .handleStorageMessage({
+        type: "STORAGE_DISMISS_LEGACY",
+        defaultYaml: invalidYaml,
+        expectedGeneration: "gen-1",
+        expectedRevision: 3,
+      })
+      .then((r) => {
+        resMatch = r;
+      });
+    flushMicrotasks();
+    assertEqual(resMatch && resMatch.ok, false, `STORAGE_DISMISS_LEGACY CAS一致(${label}) は拒否されるべき`);
+    assertEqual(resMatch && resMatch.code, "INVALID_YAML", `STORAGE_DISMISS_LEGACY CAS一致(${label}) は INVALID_YAML であるべき`);
+
+    let resStale = null;
+    sharedHub.background
+      .handleStorageMessage({
+        type: "STORAGE_DISMISS_LEGACY",
+        defaultYaml: invalidYaml,
+        expectedGeneration: "stale-gen",
+        expectedRevision: 0,
+      })
+      .then((r) => {
+        resStale = r;
+      });
+    flushMicrotasks();
+    assertEqual(resStale && resStale.ok, false, `STORAGE_DISMISS_LEGACY CAS不一致(${label}) は拒否されるべき`);
+    assertEqual(
+      resStale && resStale.code,
+      "INVALID_YAML",
+      `STORAGE_DISMISS_LEGACY CAS不一致(${label}) は REVISION_CONFLICT より先に INVALID_YAML であるべき`
+    );
+  }
+
+  assertEqual(sharedHub.storageSets.length, 0, "不正YAMLのReset/Dismissでは一切ストレージへ書き込まないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, MULTI_PAGE_YAML, "有効設定が保護されるべき");
+  assertEqual(sharedHub.storageData.yamlRevision, 3, "リビジョン3が維持されるべき");
+  assertEqual(sharedHub.storageData.storageGeneration, "gen-1", "世代gen-1が維持されるべき");
+
+  // 3) background: 既存の保存済み annotationsYaml 自体が破損している状態での STORAGE_DISMISS_LEGACY も再保存を拒否する
+  const corruptedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: 'version: "1.0"\nnot-pages: true',
+      yamlRevision: 1,
+      storageGeneration: "gen-corrupt",
+      legacyMigrationHandled: false,
+      legacyUnmigratedKeys: ["yamlConfig"],
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+  let corruptDismissRes = null;
+  corruptedHub.background
+    .handleStorageMessage({
+      type: "STORAGE_DISMISS_LEGACY",
+      defaultYaml: MULTI_PAGE_YAML,
+      expectedGeneration: "gen-corrupt",
+      expectedRevision: 1,
+    })
+    .then((r) => {
+      corruptDismissRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(corruptDismissRes && corruptDismissRes.ok, false, "既存YAML破損時のDismissも拒否されるべき");
+  assertEqual(corruptDismissRes && corruptDismissRes.code, "INVALID_YAML", "codeはINVALID_YAMLであるべき");
+  assertEqual(corruptedHub.storageSets.length, 0, "破損YAMLを新リビジョンで再保存しないべき");
+
+  // 4) sidepanel 直接ストレージフォールバック経路でも Reset / Dismiss の不正YAMLを拒否する
+  const directEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    useDirectStorageFallback: true,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 2,
+      storageGeneration: "gen-fb",
+    },
+  });
+  flushMicrotasks();
+
+  let fbResetNonStr = null;
+  directEnv.sidepanel
+    .executeLocalStorageFallback({
+      type: "STORAGE_RESET_DEFAULT",
+      yaml: null,
+    })
+    .then((r) => {
+      fbResetNonStr = r;
+    });
+  flushMicrotasks();
+  assertEqual(fbResetNonStr && fbResetNonStr.ok, false, "フォールバックResetで非文字列は拒否されるべき");
+  assertEqual(fbResetNonStr && fbResetNonStr.code, "INVALID_ARGUMENT", "非文字列はINVALID_ARGUMENTであるべき");
+
+  let fbResetInvalid = null;
+  directEnv.sidepanel
+    .executeLocalStorageFallback({
+      type: "STORAGE_RESET_DEFAULT",
+      yaml: 'version: "2.0"\npages: []',
+    })
+    .then((r) => {
+      fbResetInvalid = r;
+    });
+  flushMicrotasks();
+  assertEqual(fbResetInvalid && fbResetInvalid.ok, false, "フォールバックResetで不正YAMLは拒否されるべき");
+  assertEqual(fbResetInvalid && fbResetInvalid.code, "INVALID_YAML", "不正YAMLはINVALID_YAMLであるべき");
+
+  let fbDismissStaleInvalid = null;
+  directEnv.sidepanel
+    .executeLocalStorageFallback({
+      type: "STORAGE_DISMISS_LEGACY",
+      defaultYaml: "pages: [",
+      expectedGeneration: "stale-gen",
+      expectedRevision: 0,
+    })
+    .then((r) => {
+      fbDismissStaleInvalid = r;
+    });
+  flushMicrotasks();
+  assertEqual(fbDismissStaleInvalid && fbDismissStaleInvalid.ok, false, "フォールバックDismissで不正YAMLは拒否されるべき");
+  assertEqual(
+    fbDismissStaleInvalid && fbDismissStaleInvalid.code,
+    "INVALID_YAML",
+    "フォールバックDismissでもREVISION_CONFLICTより先にINVALID_YAMLを返すべき"
+  );
+
+  assertEqual(directEnv.storageSets.length, 0, "フォールバック経路でも一切ストレージへ書き込まないべき");
+  assertEqual(directEnv.storageData.annotationsYaml, MULTI_PAGE_YAML, "フォールバック経路でも有効設定が保護されるべき");
+});
+
+test("sidepanel: ブローカーが検証不能などのSTORAGE_ERROR詳細を返した場合、Normal update・強制上書き・Reset・Legacy-dismissの全経路で詳細がUIに表示される", () => {
+  const expectedDetail = "YAML検証モジュールが利用できないため";
+
+  // 1) Normal update (Apply)
+  const hubNormal = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+  const envNormal = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub: hubNormal,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+  envNormal.elements["yaml-input"].value = MULTI_PAGE_YAML.replace("画面構成説明", "更新試行");
+  envNormal.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(
+    envNormal.elements["error-message"].textContent.includes(expectedDetail),
+    true,
+    "Normal update失敗時にブローカーのresponse.error詳細がUIに表示されるべき"
+  );
+
+  // 2) 強制上書き (Overwrite)
+  const hubOverwrite = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+  const envOverwrite = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub: hubOverwrite,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+  // ローカル編集＋外部変更通知で競合状態に入る
+  envOverwrite.elements["yaml-input"].value = MULTI_PAGE_YAML.replace("画面構成説明", "ローカル案");
+  envOverwrite.elements["yaml-input"].dispatchEvent("input");
+  hubOverwrite.onChanged.fire(
+    {
+      annotationsYaml: {
+        oldValue: MULTI_PAGE_YAML,
+        newValue: MULTI_PAGE_YAML.replace("画面構成説明", "他ウィンドウ更新"),
+      },
+      yamlRevision: { oldValue: 1, newValue: 2 },
+      storageGeneration: { oldValue: "initial", newValue: "initial" },
+      yamlMutationId: { oldValue: null, newValue: "mut-other-ow" },
+    },
+    "local"
+  );
+  envOverwrite.elements["overwrite-yaml-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(
+    envOverwrite.elements["error-message"].textContent.includes(expectedDetail),
+    true,
+    "強制上書き失敗時にブローカーのresponse.error詳細がUIに表示されるべき"
+  );
+
+  // 3) Reset (既定値で初期化)
+  const hubReset = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageGetError: "initial read error",
+  });
+  const envReset = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub: hubReset,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+  hubReset.setStorageGetError(null);
+  envReset.elements["reset-default-btn"].dispatchEvent("click");
+  envReset.elements["confirm-reset-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(
+    envReset.elements["error-message"].textContent.includes(expectedDetail),
+    true,
+    "Reset失敗時にブローカーのresponse.error詳細がUIに表示されるべき"
+  );
+
+  // 4) Legacy-dismiss (移行スキップ)
+  const hubDismiss = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: {
+      yamlConfig: 'rules:\n  - selector: "a"\n',
+    },
+  });
+  const envDismiss = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub: hubDismiss,
+    tabId: 1,
+    tabUrl: "https://example.com/",
+  });
+  flushMicrotasks();
+  envDismiss.elements["dismiss-legacy-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(
+    envDismiss.elements["error-message"].textContent.includes(expectedDetail),
+    true,
+    "Legacy-dismiss失敗時にブローカーのresponse.error詳細がUIに表示されるべき"
+  );
+});
+
+test("background/fallback: 型確認→YAML検証→CAS検証→CAS比較の順序で評価されCAS引数欠落時でも不正YAMLや検証不能エラーが優先される", () => {
+  const hubNormal = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 2,
+      storageGeneration: "gen-order",
+    },
+  });
+  const hubNoValidator = createSharedStorageHub({
+    disableImportScripts: true,
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 2,
+      storageGeneration: "gen-order",
+    },
+  });
+
+  // 1) background: CAS欠落＋不正YAML -> INVALID_YAML (CAS検証より先)
+  for (const [label, msg] of [
+    ["UPDATE(CAS欠落+不正YAML)", { type: "STORAGE_UPDATE_YAML", yaml: 'version: "2.0"\npages: []' }],
+    [
+      "DISMISS(CAS欠落+不正YAML)",
+      { type: "STORAGE_DISMISS_LEGACY", defaultYaml: "pages: [" },
+    ],
+  ]) {
+    let res = null;
+    hubNormal.background.handleStorageMessage(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.code, "INVALID_YAML", `${label}: CAS欠落より先にINVALID_YAMLが返るべき`);
+  }
+
+  // 2) background: CAS欠落＋検証モジュール欠落＋非空YAML -> STORAGE_ERROR (CAS検証より先)
+  for (const [label, msg] of [
+    ["UPDATE(CAS欠落+検証不能)", { type: "STORAGE_UPDATE_YAML", yaml: MULTI_PAGE_YAML }],
+    [
+      "DISMISS(CAS不正+検証不能)",
+      {
+        type: "STORAGE_DISMISS_LEGACY",
+        defaultYaml: MULTI_PAGE_YAML,
+        expectedGeneration: "",
+        expectedRevision: -1,
+      },
+    ],
+  ]) {
+    let res = null;
+    hubNoValidator.background.handleStorageMessage(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.code, "STORAGE_ERROR", `${label}: CAS検証より先にSTORAGE_ERRORが返るべき`);
+  }
+
+  // 3) background: CAS欠落＋有効YAML -> INVALID_ARGUMENT (YAML検証通過後にCAS検証)
+  for (const [label, msg] of [
+    ["UPDATE(CAS欠落+有効YAML)", { type: "STORAGE_UPDATE_YAML", yaml: MULTI_PAGE_YAML }],
+    ["DISMISS(CAS欠落+有効YAML)", { type: "STORAGE_DISMISS_LEGACY", defaultYaml: MULTI_PAGE_YAML }],
+  ]) {
+    let res = null;
+    hubNormal.background.handleStorageMessage(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.code, "INVALID_ARGUMENT", `${label}: 有効YAMLならCAS検証でINVALID_ARGUMENTが返るべき`);
+  }
+
+  // 4) sidepanel fallback: CAS欠落＋不正YAML -> INVALID_YAML、CAS欠落＋有効YAML -> INVALID_ARGUMENT
+  const directEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    useDirectStorageFallback: true,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 2,
+      storageGeneration: "gen-fb-order",
+    },
+  });
+  flushMicrotasks();
+
+  for (const [label, msg, expectedCode] of [
+    ["FB UPDATE(CAS欠落+不正YAML)", { type: "STORAGE_UPDATE_YAML", yaml: "pages: [" }, "INVALID_YAML"],
+    ["FB DISMISS(CAS欠落+不正YAML)", { type: "STORAGE_DISMISS_LEGACY", defaultYaml: "" }, "INVALID_YAML"],
+    ["FB UPDATE(CAS欠落+有効YAML)", { type: "STORAGE_UPDATE_YAML", yaml: MULTI_PAGE_YAML }, "INVALID_ARGUMENT"],
+    ["FB DISMISS(CAS欠落+有効YAML)", { type: "STORAGE_DISMISS_LEGACY", defaultYaml: MULTI_PAGE_YAML }, "INVALID_ARGUMENT"],
+  ]) {
+    let res = null;
+    directEnv.sidepanel.executeLocalStorageFallback(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.code, expectedCode, `${label}: ${expectedCode} が返るべき`);
+  }
+});
+
+test("sidepanel: ブローカー利用不能時(fallback)は全書き込み操作がfail-closedになり複数パネルの無ロック競合による設定消失を防ぐ", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "initial",
+    },
+  });
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    useDirectStorageFallback: true,
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    useDirectStorageFallback: true,
+    tabId: 2,
+    tabUrl: "http://localhost/area",
+  });
+  flushMicrotasks();
+
+  // 両パネルから同時に有効YAMLで保存を試みても、ブローカー不在のため fail-closed で拒否される
+  panelA.elements["yaml-input"].value = MULTI_PAGE_YAML.replace("画面構成説明", "Aの編集");
+  panelB.elements["yaml-input"].value = MULTI_PAGE_YAML.replace("画面構成説明", "Bの編集");
+  panelA.elements["apply-btn"].dispatchEvent("click");
+  panelB.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, 0, "ブローカー不在時は一切ストレージへ書き込まないべき");
+  assertEqual(sharedHub.storageData.annotationsYaml, MULTI_PAGE_YAML, "既存設定が後勝ちで破壊されないべき");
+  assertEqual(
+    panelA.elements["error-message"].textContent.includes("ストレージブローカーが利用できないため"),
+    true,
+    "パネルAのUIにブローカー利用不能の詳細エラーが表示されるべき"
+  );
+  assertEqual(
+    panelB.elements["error-message"].textContent.includes("ストレージブローカーが利用できないため"),
+    true,
+    "パネルBのUIにブローカー利用不能の詳細エラーが表示されるべき"
+  );
+
+  // 他の全書き込み操作（強制上書き・選択ルールセット・Reset・Legacy-dismiss）もすべて fail-closed になる
+  const validWriteMsgs = [
+    {
+      type: "STORAGE_UPDATE_YAML",
+      yaml: MULTI_PAGE_YAML,
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+    },
+    {
+      type: "STORAGE_FORCE_OVERWRITE_YAML",
+      yaml: MULTI_PAGE_YAML,
+    },
+    {
+      type: "STORAGE_SET_SELECTED_RULESET",
+      urlKey: "http://localhost/area",
+      rulesetName: "操作手順説明",
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+    },
+    {
+      type: "STORAGE_RESET_DEFAULT",
+      yaml: MULTI_PAGE_YAML,
+      markLegacyHandled: true,
+    },
+    {
+      type: "STORAGE_DISMISS_LEGACY",
+      defaultYaml: MULTI_PAGE_YAML,
+      expectedGeneration: "initial",
+      expectedRevision: 1,
+    },
+  ];
+  for (const msg of validWriteMsgs) {
+    let res = null;
+    panelA.sidepanel.executeLocalStorageFallback(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.ok, false, `${msg.type} はブローカー不在時にfail-closedで拒否されるべき`);
+    assertEqual(res && res.code, "STORAGE_ERROR", `${msg.type} のcodeはSTORAGE_ERRORであるべき`);
+  }
+  assertEqual(sharedHub.storageSets.length, 0, "全書き込み操作で一度もchrome.storage.local.setが呼ばれないべき");
 });
 
 // --- content.js: applyAnnotations ---

@@ -16,6 +16,8 @@
       --primary-hover: #0062cc;
       --secondary-bg: #eef1f5;
       --secondary-hover: #e1e6ec;
+      --danger: #cf1322;
+      --danger-hover: #a8071a;
       --error-bg: #fff2f0;
       --error-border: #ffccc7;
       --error-text: #cf1322;
@@ -38,6 +40,8 @@
         --primary-hover: #1f6feb;
         --secondary-bg: #21262d;
         --secondary-hover: #30363d;
+        --danger: #da3633;
+        --danger-hover: #b62324;
         --error-bg: rgba(248, 81, 73, 0.14);
         --error-border: rgba(248, 81, 73, 0.45);
         --error-text: #ff7b72;
@@ -90,6 +94,89 @@
       margin: 0;
       font-size: 12px;
       color: var(--muted);
+    }
+
+    .banner {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      font-size: 12px;
+    }
+
+    .banner.visible {
+      display: flex;
+    }
+
+    .banner.error {
+      background: var(--error-bg);
+      border-color: var(--error-border);
+      color: var(--error-text);
+    }
+
+    .banner.warning {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+
+    .banner-text {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .banner-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .banner-actions button {
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+
+    .confirm-area {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 6px;
+      border-top: 1px solid var(--error-border);
+    }
+
+    .confirm-area.visible {
+      display: flex;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+
+    .btn-secondary {
+      background: var(--secondary-bg);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--secondary-hover);
+    }
+
+    .btn-danger {
+      background: var(--danger);
+      color: #ffffff;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger-hover);
     }
 
     .selection-panel {
@@ -200,6 +287,11 @@
       outline-offset: -1px;
     }
 
+    #yaml-input:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
     .actions {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -281,17 +373,49 @@
       <p class="subtitle">YAMLで指定したCSSセレクタに枠線と連番バッジを描画します</p>
     </header>
 
+    <section id="storage-recovery-banner" class="banner error" role="alert" aria-live="assertive">
+      <p id="storage-recovery-message" class="banner-text"></p>
+      <div class="banner-actions">
+        <button id="retry-load-btn" class="btn-primary" type="button">再読み込み</button>
+        <button id="reset-default-btn" class="btn-secondary" type="button">既定値で初期化...</button>
+      </div>
+      <div id="reset-confirm-area" class="confirm-area">
+        <p class="banner-text">保存済みの既存設定が存在する場合、既定値で上書きされます。本当に初期化してよろしいですか？</p>
+        <div class="banner-actions">
+          <button id="confirm-reset-btn" class="btn-danger" type="button">既定値で初期化する</button>
+          <button id="cancel-reset-btn" class="btn-secondary" type="button">キャンセル</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="legacy-migration-banner" class="banner warning" role="region" aria-label="旧設定からの移行">
+      <p id="legacy-migration-message" class="banner-text"></p>
+      <div class="banner-actions">
+        <button id="migrate-legacy-btn" class="btn-primary" type="button">新形式へ自動移行</button>
+        <button id="export-legacy-btn" class="btn-secondary" type="button">旧設定をエクスポート</button>
+        <button id="dismiss-legacy-btn" class="btn-secondary" type="button">移行せず既定値で開始</button>
+      </div>
+    </section>
+
+    <section id="conflict-banner" class="banner warning" role="alert" aria-live="polite">
+      <p id="conflict-message" class="banner-text"></p>
+      <div class="banner-actions">
+        <button id="reload-latest-btn" class="btn-primary" type="button">最新設定を読み込む</button>
+        <button id="overwrite-yaml-btn" class="btn-danger" type="button">現在の内容で上書き保存</button>
+      </div>
+    </section>
+
     <section class="selection-panel" aria-label="適用対象ルールセット">
       <div class="selection-meta">
         <span class="selection-label">ページパターン:</span>
-        <span id="current-page-name" class="selection-value">一致するページなし</span>
+        <span id="current-page-name" class="selection-value">読込中...</span>
         <span class="selection-label">選択中ルール:</span>
         <span id="current-ruleset-name" class="selection-value">—</span>
       </div>
       <div class="ruleset-control">
         <label for="ruleset-select">ルールセット選択</label>
         <select id="ruleset-select" disabled>
-          <option value="">一致するページなし</option>
+          <option value="">読込中...</option>
         </select>
       </div>
     </section>
@@ -301,15 +425,16 @@
         <span>YAML設定</span>
         <span class="shortcut-hint">Ctrl+Enter で適用</span>
       </label>
-      <textarea id="yaml-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      <textarea id="yaml-input" disabled spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
     </section>
 
     <div class="actions">
-      <button id="apply-btn" type="button">描画適用</button>
-      <button id="clear-btn" type="button">クリア</button>
+      <button id="apply-btn" type="button" disabled>描画適用</button>
+      <button id="clear-btn" type="button" disabled>クリア</button>
     </div>
 
     <div id="status-message" class="message-box" role="status" aria-live="polite"></div>
+    <div id="warning-message" class="message-box" role="status" aria-live="polite"></div>
     <div id="error-message" class="message-box" role="alert" aria-live="assertive"></div>
   </main>
 

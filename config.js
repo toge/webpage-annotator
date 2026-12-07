@@ -2,6 +2,8 @@
 
 (() => {
   const SUPPORTED_VERSION = "1.0";
+  const LEGACY_STORAGE_KEY = "yamlConfig";
+  const LEGACY_STORAGE_PREFIX = "yamlConfig:";
   const DEFAULT_COLOR = "#FF3B30";
   const DEFAULT_PADDING = 0;
   const DEFAULT_START_NUMBER = 1;
@@ -40,17 +42,47 @@
     '            prefix: "手順-"',
   ].join("\n");
 
+  const getJsYaml = () => {
+    if (typeof window !== "undefined" && window && window.jsyaml) {
+      return window.jsyaml;
+    }
+    if (typeof globalThis !== "undefined" && globalThis && globalThis.jsyaml) {
+      return globalThis.jsyaml;
+    }
+    if (typeof self !== "undefined" && self && self.jsyaml) {
+      return self.jsyaml;
+    }
+    return undefined;
+  };
+
   const isPlainObject = (value) =>
     value !== null && typeof value === "object" && !Array.isArray(value);
+
+  const formatInvalidValue = (value) => {
+    if (typeof value === "string") {
+      return `"${value}"`;
+    }
+    try {
+      const serialized = JSON.stringify(value);
+      return serialized !== undefined ? serialized : String(value);
+    } catch (_error) {
+      return String(value);
+    }
+  };
+
+  const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   const isValidCssColor = (color) => {
     if (typeof CSS !== "undefined" && typeof CSS.supports === "function") {
       return CSS.supports("color", color);
     }
-    const probe = document.createElement("span");
-    probe.style.color = "";
-    probe.style.color = color;
-    return probe.style.color !== "";
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const probe = document.createElement("span");
+      probe.style.color = "";
+      probe.style.color = color;
+      return probe.style.color !== "";
+    }
+    return true;
   };
 
   const resolveStartNumber = (rawValue, fallback, label) => {
@@ -98,45 +130,6 @@
         return;
       }
 
-      if (typeof rawRule.selector !== "string" || !rawRule.selector.trim()) {
-        warnings.push(`${ruleLabel}: 'selector' が未指定または空のためスキップしました。`);
-        return;
-      }
-
-      const selector = rawRule.selector.trim();
-      try {
-        selectorValidator.querySelector(selector);
-      } catch (selectorError) {
-        warnings.push(
-          `${ruleLabel}: 不正なCSSセレクタ "${selector}" をスキップしました (${selectorError.message})。`
-        );
-        return;
-      }
-
-      let color = DEFAULT_COLOR;
-      if (rawRule.color !== undefined && rawRule.color !== null && String(rawRule.color).trim() !== "") {
-        const candidateColor = String(rawRule.color).trim();
-        if (isValidCssColor(candidateColor)) {
-          color = candidateColor;
-        } else {
-          warnings.push(
-            `${ruleLabel}: 不正な色 "${candidateColor}" のためデフォルト色 (${DEFAULT_COLOR}) を使用します。`
-          );
-        }
-      }
-
-      let padding = DEFAULT_PADDING;
-      if (rawRule.padding !== undefined && rawRule.padding !== null && rawRule.padding !== "") {
-        const candidatePadding = Number(rawRule.padding);
-        if (Number.isFinite(candidatePadding) && candidatePadding >= 0) {
-          padding = candidatePadding;
-        } else {
-          warnings.push(
-            `${ruleLabel}: 不正な padding "${rawRule.padding}" のためデフォルト値 (${DEFAULT_PADDING}) を使用します。`
-          );
-        }
-      }
-
       let prefix = DEFAULT_PREFIX;
       if (rawRule.prefix !== undefined && rawRule.prefix !== null) {
         if (typeof rawRule.prefix !== "string") {
@@ -163,6 +156,58 @@
         }
       }
 
+      if (typeof rawRule.selector !== "string" || !rawRule.selector.trim()) {
+        warnings.push(`${ruleLabel}: 'selector' が未指定または空のためスキップしました。`);
+        return;
+      }
+
+      const selector = rawRule.selector.trim();
+      if (selectorValidator && typeof selectorValidator.querySelector === "function") {
+        try {
+          selectorValidator.querySelector(selector);
+        } catch (selectorError) {
+          warnings.push(
+            `${ruleLabel}: 不正なCSSセレクタ "${selector}" をスキップしました (${selectorError.message})。`
+          );
+          return;
+        }
+      }
+
+      let color = DEFAULT_COLOR;
+      if (rawRule.color !== undefined && rawRule.color !== null) {
+        if (typeof rawRule.color !== "string") {
+          warnings.push(
+            `${ruleLabel}: 不正な色 ${formatInvalidValue(rawRule.color)} のためデフォルト色 (${DEFAULT_COLOR}) を使用します。`
+          );
+        } else {
+          const candidateColor = rawRule.color.trim();
+          if (candidateColor !== "") {
+            if (isValidCssColor(candidateColor)) {
+              color = candidateColor;
+            } else {
+              warnings.push(
+                `${ruleLabel}: 不正な色 "${candidateColor}" のためデフォルト色 (${DEFAULT_COLOR}) を使用します。`
+              );
+            }
+          }
+        }
+      }
+
+      let padding = DEFAULT_PADDING;
+      if (rawRule.padding !== undefined && rawRule.padding !== null) {
+        if (
+          typeof rawRule.padding === "number" &&
+          Number.isFinite(rawRule.padding) &&
+          rawRule.padding >= 0
+        ) {
+          padding = rawRule.padding;
+        } else {
+          warnings.push(
+            `${ruleLabel}: 不正な padding ${formatInvalidValue(rawRule.padding)} のためデフォルト値 (${DEFAULT_PADDING}) を使用します。`
+          );
+        }
+      }
+
       rules.push({ selector, color, padding, prefix, suffix, text });
     });
 
@@ -175,7 +220,8 @@
   };
 
   const parseAndValidateConfig = (yamlText) => {
-    if (typeof window.jsyaml === "undefined" || typeof window.jsyaml.load !== "function") {
+    const jsyamlLib = getJsYaml();
+    if (typeof jsyamlLib === "undefined" || typeof jsyamlLib.load !== "function") {
       throw new Error("js-yaml ライブラリの読み込みに失敗しました。");
     }
 
@@ -185,7 +231,7 @@
 
     let parsed;
     try {
-      parsed = window.jsyaml.load(yamlText);
+      parsed = jsyamlLib.load(yamlText);
     } catch (error) {
       throw new Error(`YAML構文エラー: ${error.message}`);
     }
@@ -206,7 +252,10 @@
       throw new Error("'pages' には 1 件以上のページ定義を指定してください。");
     }
 
-    const selectorValidator = document.createDocumentFragment();
+    const selectorValidator =
+      typeof document !== "undefined" && typeof document.createDocumentFragment === "function"
+        ? document.createDocumentFragment()
+        : null;
     const pages = parsed.pages.map((rawPage, pageIndex) => {
       const pageNo = pageIndex + 1;
       if (!isPlainObject(rawPage)) {
@@ -332,24 +381,328 @@
     return page.rulesets[0];
   };
 
-  if (typeof window !== "undefined") {
-    window.__webpageAnnotatorConfig = {
-      SUPPORTED_VERSION,
-      DEFAULT_COLOR,
-      DEFAULT_PADDING,
-      DEFAULT_START_NUMBER,
-      DEFAULT_PREFIX,
-      DEFAULT_SUFFIX,
-      DEFAULT_TEXT,
-      NUMBERING_MODE_GLOBAL,
-      NUMBERING_MODE_PER_RULE,
-      DEFAULT_NUMBERING_MODE,
-      DEFAULT_ROUNDED,
-      DEFAULT_YAML,
-      parseAndValidateConfig,
-      normalizeUrlKey,
-      findMatchingPage,
-      resolveSelectedRuleset,
+  const extractLegacyEntries = (storageItems) => {
+    if (!isPlainObject(storageItems)) {
+      return [];
+    }
+    const urlEntries = [];
+    let defaultEntry = null;
+    for (const key of Object.keys(storageItems)) {
+      const value = storageItems[key];
+      if (typeof value !== "string" || !value.trim()) {
+        continue;
+      }
+      if (key === LEGACY_STORAGE_KEY) {
+        defaultEntry = { key, url: null, yaml: value };
+      } else if (key.startsWith(LEGACY_STORAGE_PREFIX)) {
+        const url = key.slice(LEGACY_STORAGE_PREFIX.length);
+        if (url) {
+          urlEntries.push({ key, url, yaml: value });
+        }
+      }
+    }
+    urlEntries.sort((a, b) => a.key.localeCompare(b.key));
+    if (defaultEntry) {
+      urlEntries.push(defaultEntry);
+    }
+    return urlEntries;
+  };
+
+  const buildLegacyExportPayload = (legacyEntries) => ({
+    format: "webpage-annotator-legacy-backup",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    entries: Array.isArray(legacyEntries)
+      ? legacyEntries.map((entry) => ({
+          key: entry.key,
+          url: entry.url,
+          yaml: entry.yaml,
+        }))
+      : [],
+  });
+
+  const migrateLegacyConfigs = (legacyEntries, options = {}) => {
+    const jsyamlLib = getJsYaml();
+    if (
+      typeof jsyamlLib === "undefined" ||
+      typeof jsyamlLib.load !== "function" ||
+      typeof jsyamlLib.dump !== "function"
+    ) {
+      throw new Error("js-yaml ライブラリの読み込みに失敗しました。");
+    }
+
+    if (!Array.isArray(legacyEntries) || legacyEntries.length === 0) {
+      throw new Error("移行対象の旧設定が見つかりませんでした。");
+    }
+
+    const selectorValidator =
+      typeof document !== "undefined" && typeof document.createDocumentFragment === "function"
+        ? document.createDocumentFragment()
+        : null;
+    const pages = [];
+    const warnings = [];
+    const failedEntries = [];
+    const migratedKeys = [];
+    const usedPageNames = new Set();
+
+    let existingRoot = null;
+    let existingPages = [];
+    if (options && typeof options.existingYaml === "string") {
+      try {
+        parseAndValidateConfig(options.existingYaml);
+      } catch (existingError) {
+        const detail =
+          existingError && existingError.message ? existingError.message : String(existingError);
+        throw new Error(
+          `現在のYAML設定にエラーがあるため、未移行の旧設定を再移行できません。先に現在のYAMLエラーを修正してください。\n詳細: ${detail}`
+        );
+      }
+      const loadedExisting = jsyamlLib.load(options.existingYaml);
+      if (isPlainObject(loadedExisting) && Array.isArray(loadedExisting.pages)) {
+        existingRoot = loadedExisting;
+        existingPages = loadedExisting.pages.slice();
+        for (const page of existingPages) {
+          if (isPlainObject(page) && typeof page.name === "string" && page.name.trim()) {
+            usedPageNames.add(page.name.trim());
+          }
+        }
+      }
+    }
+
+    const makeUniquePageName = (baseName) => {
+      let candidate = baseName;
+      let counter = 2;
+      while (usedPageNames.has(candidate)) {
+        candidate = `${baseName} (${counter})`;
+        counter += 1;
+      }
+      usedPageNames.add(candidate);
+      return candidate;
     };
+
+    for (const entry of legacyEntries) {
+      const entryLabel = entry && entry.url ? `旧設定 (${entry.url})` : "旧設定 (共通)";
+      try {
+        if (!entry || typeof entry.yaml !== "string" || !entry.yaml.trim()) {
+          throw new Error("YAMLが空です。");
+        }
+        let parsed;
+        try {
+          parsed = jsyamlLib.load(entry.yaml);
+        } catch (parseError) {
+          throw new Error(`YAML構文エラー: ${parseError.message}`);
+        }
+        if (!isPlainObject(parsed)) {
+          throw new Error("ルートがオブジェクトではありません。");
+        }
+
+        const startNumber = resolveStartNumber(parsed.startNumber, DEFAULT_START_NUMBER, entryLabel);
+        const numberingMode = resolveNumberingMode(
+          parsed.numberingMode,
+          DEFAULT_NUMBERING_MODE,
+          entryLabel
+        );
+        const rounded = resolveRounded(parsed.rounded, DEFAULT_ROUNDED, entryLabel);
+        const { rules, warnings: ruleWarnings } = parseRules(
+          parsed.rules,
+          entryLabel,
+          selectorValidator
+        );
+
+        for (const w of ruleWarnings) {
+          warnings.push(w);
+        }
+
+        const serializedRules = rules.map((rule) => {
+          const obj = {
+            selector: rule.selector,
+            color: rule.color,
+            padding: rule.padding,
+          };
+          if (rule.prefix !== DEFAULT_PREFIX) {
+            obj.prefix = rule.prefix;
+          }
+          if (rule.suffix !== DEFAULT_SUFFIX) {
+            obj.suffix = rule.suffix;
+          }
+          if (rule.text !== DEFAULT_TEXT) {
+            obj.text = rule.text;
+          }
+          return obj;
+        });
+
+        const pageName = makeUniquePageName(
+          entry.url ? `移行: ${entry.url}` : "移行された共通設定"
+        );
+        const urlPattern = entry.url ? `^${escapeRegExp(entry.url)}(?:[?#].*)?$` : ".*";
+
+        pages.push({
+          name: pageName,
+          url_pattern: urlPattern,
+          startNumber,
+          numberingMode,
+          rounded,
+          rulesets: [
+            {
+              name: "移行されたルールセット",
+              rules: serializedRules,
+            },
+          ],
+        });
+        if (typeof entry.key === "string" && entry.key) {
+          migratedKeys.push(entry.key);
+        }
+      } catch (error) {
+        const reason = error && error.message ? error.message : String(error);
+        failedEntries.push({
+          key: entry ? entry.key : "",
+          url: entry ? entry.url : null,
+          yaml: entry && typeof entry.yaml === "string" ? entry.yaml : "",
+          reason,
+        });
+        warnings.push(`${entryLabel}: 自動移行をスキップしました (${reason})`);
+      }
+    }
+
+    if (pages.length === 0) {
+      const detail = failedEntries.map((item) => `- ${item.key}: ${item.reason}`).join("\n");
+      throw new Error(
+        `旧設定を自動移行できませんでした。先に「旧設定をエクスポート」してバックアップを保存してください。\n${detail}`
+      );
+    }
+
+    const isCatchAllPattern = (pattern) => {
+      if (typeof pattern !== "string") {
+        return false;
+      }
+      const trimmed = pattern.trim();
+      return trimmed === ".*" || trimmed === "^.*$" || trimmed === "^.*";
+    };
+
+    const urlSpecificNewPages = pages.filter((page) => !isCatchAllPattern(page.url_pattern));
+    const commonNewPages = pages.filter((page) => isCatchAllPattern(page.url_pattern));
+
+    let finalPages = [...urlSpecificNewPages, ...commonNewPages];
+    if (existingPages.length > 0) {
+      const catchAllIndex = existingPages.findIndex(
+        (page) => isPlainObject(page) && isCatchAllPattern(page.url_pattern)
+      );
+      if (catchAllIndex >= 0) {
+        let targetCatchAllPage = existingPages[catchAllIndex];
+        if (commonNewPages.length > 0) {
+          const existingRulesets = Array.isArray(targetCatchAllPage.rulesets)
+            ? targetCatchAllPage.rulesets.slice()
+            : [];
+          const usedRulesetNames = new Set(
+            existingRulesets
+              .map((rs) =>
+                isPlainObject(rs) && typeof rs.name === "string" ? rs.name.trim() : ""
+              )
+              .filter(Boolean)
+          );
+          const makeUniqueRulesetName = (baseName) => {
+            let candidate = baseName;
+            let counter = 2;
+            while (usedRulesetNames.has(candidate)) {
+              candidate = `${baseName} (${counter})`;
+              counter += 1;
+            }
+            usedRulesetNames.add(candidate);
+            return candidate;
+          };
+          const mergedRulesets = [...existingRulesets];
+          for (const commonPage of commonNewPages) {
+            const sourceRulesets = Array.isArray(commonPage.rulesets) ? commonPage.rulesets : [];
+            for (const sourceRs of sourceRulesets) {
+              const rawName =
+                isPlainObject(sourceRs) && typeof sourceRs.name === "string" && sourceRs.name.trim()
+                  ? sourceRs.name.trim()
+                  : "移行された共通ルールセット";
+              const baseName =
+                rawName === "移行されたルールセット" ? "移行された共通ルールセット" : rawName;
+              mergedRulesets.push({
+                name: makeUniqueRulesetName(baseName),
+                startNumber: commonPage.startNumber,
+                numberingMode: commonPage.numberingMode,
+                rounded: commonPage.rounded,
+                rules: sourceRs.rules,
+              });
+            }
+          }
+          targetCatchAllPage = {
+            ...targetCatchAllPage,
+            rulesets: mergedRulesets,
+          };
+        }
+        finalPages = [
+          ...existingPages.slice(0, catchAllIndex),
+          ...urlSpecificNewPages,
+          targetCatchAllPage,
+          ...existingPages.slice(catchAllIndex + 1),
+        ];
+      } else {
+        finalPages = [...existingPages, ...urlSpecificNewPages, ...commonNewPages];
+      }
+    }
+
+    const dumpRoot = existingRoot
+      ? {
+          ...existingRoot,
+          version: SUPPORTED_VERSION,
+          pages: finalPages,
+        }
+      : {
+          version: SUPPORTED_VERSION,
+          pages: finalPages,
+        };
+
+    const yamlText = jsyamlLib
+      .dump(dumpRoot, {
+        noRefs: true,
+        lineWidth: -1,
+      })
+      .trimEnd();
+
+    // 生成されたYAMLが新スキーマで確実に検証通過することを確認
+    parseAndValidateConfig(yamlText);
+
+    return {
+      yamlText,
+      migratedCount: pages.length,
+      migratedKeys,
+      warnings,
+      failedEntries,
+    };
+  };
+
+  const exportedConfig = {
+    SUPPORTED_VERSION,
+    LEGACY_STORAGE_KEY,
+    LEGACY_STORAGE_PREFIX,
+    DEFAULT_COLOR,
+    DEFAULT_PADDING,
+    DEFAULT_START_NUMBER,
+    DEFAULT_PREFIX,
+    DEFAULT_SUFFIX,
+    DEFAULT_TEXT,
+    NUMBERING_MODE_GLOBAL,
+    NUMBERING_MODE_PER_RULE,
+    DEFAULT_NUMBERING_MODE,
+    DEFAULT_ROUNDED,
+    DEFAULT_YAML,
+    parseAndValidateConfig,
+    normalizeUrlKey,
+    findMatchingPage,
+    resolveSelectedRuleset,
+    extractLegacyEntries,
+    buildLegacyExportPayload,
+    migrateLegacyConfigs,
+  };
+
+  if (typeof window !== "undefined") {
+    window.__webpageAnnotatorConfig = exportedConfig;
+  }
+  if (typeof globalThis !== "undefined") {
+    globalThis.__webpageAnnotatorConfig = exportedConfig;
   }
 })();

@@ -6,6 +6,13 @@
   }
   window.__webpageAnnotatorInitialized = true;
 
+  const documentToken =
+    typeof window.__webpageAnnotatorDocumentToken === "string" &&
+    window.__webpageAnnotatorDocumentToken
+      ? window.__webpageAnnotatorDocumentToken
+      : `doc-token-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  window.__webpageAnnotatorDocumentToken = documentToken;
+
   const CONTAINER_ID = "__webpage-annotator-overlay-root";
   const CONTAINER_ATTR = "data-webpage-annotator-overlay";
   const DEFAULT_COLOR = "#FF3B30";
@@ -425,6 +432,33 @@
 
       if (message.type === "APPLY_ANNOTATIONS") {
         try {
+          if (
+            typeof message.expectedDocumentToken === "string" &&
+            message.expectedDocumentToken &&
+            message.expectedDocumentToken !== documentToken
+          ) {
+            sendResponse({
+              ok: false,
+              code: "DOCUMENT_CHANGED",
+              error: "対象タブのページが再読み込みまたは遷移したため、適用をキャンセルしました。",
+            });
+            return false;
+          }
+          if (
+            typeof message.expectedUrl === "string" &&
+            message.expectedUrl &&
+            typeof window !== "undefined" &&
+            window.location &&
+            typeof window.location.href === "string" &&
+            window.location.href !== message.expectedUrl
+          ) {
+            sendResponse({
+              ok: false,
+              code: "URL_CHANGED",
+              error: "対象タブのページが遷移したため、適用をキャンセルしました。",
+            });
+            return false;
+          }
           const result = applyAnnotations(message.rules, {
             startNumber: message.startNumber,
             numberingMode: message.numberingMode,
@@ -442,6 +476,33 @@
 
       if (message.type === "CLEAR_ANNOTATIONS") {
         try {
+          if (
+            typeof message.expectedDocumentToken === "string" &&
+            message.expectedDocumentToken &&
+            message.expectedDocumentToken !== documentToken
+          ) {
+            sendResponse({
+              ok: false,
+              code: "DOCUMENT_CHANGED",
+              error: "対象タブのページが再読み込みまたは遷移したため、クリアをキャンセルしました。",
+            });
+            return false;
+          }
+          if (
+            typeof message.expectedUrl === "string" &&
+            message.expectedUrl &&
+            typeof window !== "undefined" &&
+            window.location &&
+            typeof window.location.href === "string" &&
+            window.location.href !== message.expectedUrl
+          ) {
+            sendResponse({
+              ok: false,
+              code: "URL_CHANGED",
+              error: "対象タブのページが遷移したため、クリアをキャンセルしました。",
+            });
+            return false;
+          }
           clearAnnotations();
           sendResponse({ ok: true });
         } catch (error) {
