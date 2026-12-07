@@ -149,8 +149,23 @@ class MockElement {
     this._listeners.get(type).push(listener);
   }
 
+  removeEventListener(type, listener) {
+    const handlers = this._listeners.get(type);
+    if (!handlers) {
+      return;
+    }
+    const idx = handlers.indexOf(listener);
+    if (idx >= 0) {
+      handlers.splice(idx, 1);
+    }
+  }
+
+  focus() {
+    this._focused = true;
+  }
+
   dispatchEvent(type, event = {}) {
-    const handlers = this._listeners.get(type) || [];
+    const handlers = [...(this._listeners.get(type) || [])];
     for (const handler of handlers) {
       handler(event);
     }
@@ -375,6 +390,7 @@ const createSidepanelEnv = (
     "current-page-name": new MockElement("span", { id: "current-page-name", connected: true }),
     "current-ruleset-name": new MockElement("span", { id: "current-ruleset-name", connected: true }),
     "ruleset-select": new MockElement("select", { id: "ruleset-select", connected: true }),
+    "yaml-editor-label": new MockElement("div", { id: "yaml-editor-label", connected: true }),
     "yaml-input": new MockElement("textarea", { id: "yaml-input", connected: true }),
     "apply-btn": new MockElement("button", { id: "apply-btn", connected: true }),
     "clear-btn": new MockElement("button", { id: "clear-btn", connected: true }),
@@ -413,6 +429,9 @@ const createSidepanelEnv = (
       timers.delete(id);
     },
   };
+  if (typeof options.matchMedia === "function") {
+    mockWindow.matchMedia = options.matchMedia;
+  }
 
   const runTimers = () => {
     const callbacks = [...timers.values()];
@@ -609,6 +628,14 @@ const createSidepanelEnv = (
   const configSource = readTextFile("config.js");
   const configFn = new Function("window", "document", "CSS", configSource);
   configFn(mockWindow, mockDocument, mockCSS);
+
+  if (options.editorApi !== undefined) {
+    mockWindow.__webpageAnnotatorEditor = options.editorApi;
+  } else if (options.disableEditorBundle !== true) {
+    const editorAdapterSource = readTextFile("src/editor/textarea-editor-adapter.js");
+    const editorAdapterFn = new Function("window", "document", editorAdapterSource);
+    editorAdapterFn(mockWindow, mockDocument);
+  }
 
   const source = readTextFile("sidepanel.js");
   const fn = new Function("window", "document", "CSS", "chrome", source);
