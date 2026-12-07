@@ -1,0 +1,22 @@
+{
+  "name": "webpage-annotator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Webpage Annotator Chrome Extension build tooling",
+  "scripts": {
+    "build:editor": "node scripts/build-sidepanel-editor.mjs",
+    "build": "npm run build:editor",
+    "test": "gjs tests/run-tests.js"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-yaml": "^6.1.3",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@lezer/highlight": "^1.2.5"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
