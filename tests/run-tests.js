@@ -1023,6 +1023,126 @@ test("config: startNumber / numberingMode / rounded は page を既定とし rul
   assertEqual(overridden.rounded, false, "ruleset の rounded: false で上書きできるべき");
 });
 
+test("config: fontSize defaults to 11 and inherits page value when ruleset is omitted or null", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(config.DEFAULT_FONT_SIZE, 11, "DEFAULT_FONT_SIZE は 11 であるべき");
+
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "既定ページ"',
+    '    url_pattern: "/default"',
+    "    rulesets:",
+    '      - name: "未指定ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "nullページ"',
+    '    url_pattern: "/null"',
+    "    fontSize: null",
+    "    rulesets:",
+    '      - name: "null継承ルールセット"',
+    "        fontSize: null",
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "継承ページ"',
+    '    url_pattern: "/inherit"',
+    "    fontSize: 16",
+    "    rulesets:",
+    '      - name: "未指定で継承"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "nullで継承"',
+    "        fontSize:",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "個別上書き"',
+    "        fontSize: 24",
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const parsed = config.parseAndValidateConfig(yamlText);
+  assertEqual(parsed.pages[0].fontSize, 11, "page 未指定時の fontSize は 11 であるべき");
+  assertEqual(parsed.pages[0].rulesets[0].fontSize, 11, "ruleset 未指定時はデフォルト 11 であるべき");
+
+  assertEqual(parsed.pages[1].fontSize, 11, "page fontSize: null 時は 11 へフォールバックするべき");
+  assertEqual(parsed.pages[1].rulesets[0].fontSize, 11, "ruleset fontSize: null 時は親 page の 11 を継承するべき");
+
+  assertEqual(parsed.pages[2].fontSize, 16, "page の fontSize: 16 が解決されるべき");
+  const [inherited, nullInherited, overridden] = parsed.pages[2].rulesets;
+  assertEqual(inherited.fontSize, 16, "ruleset 未指定時は親 page の fontSize を継承するべき");
+  assertEqual(nullInherited.fontSize, 16, "ruleset fontSize: null 時は親 page の fontSize を継承するべき");
+  assertEqual(overridden.fontSize, 24, "ruleset の fontSize 指定で個別上書きできるべき");
+});
+
+test("config: fontSize rejects non-positive non-integers and unsafe values", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(
+    config.DEFAULT_YAML.includes("fontSize"),
+    false,
+    "DEFAULT_YAML には fontSize を含めず既定 11 運用を維持するべき"
+  );
+  const defaultParsed = config.parseAndValidateConfig(config.DEFAULT_YAML);
+  assertEqual(defaultParsed.pages[0].fontSize, 11, "DEFAULT_YAML の page fontSize は 11 であるべき");
+  assertEqual(defaultParsed.pages[0].rulesets[0].fontSize, 11, "DEFAULT_YAML の ruleset fontSize は 11 であるべき");
+
+  const validFixtures = [
+    ["1", 1],
+    ["256", 256],
+    ["257", 257],
+    ["1000", 1000],
+    ["9007199254740991", Number.MAX_SAFE_INTEGER],
+  ];
+  for (const [literal, expected] of validFixtures) {
+    const parsedPage = config.parseAndValidateConfig(
+      makeSinglePageYaml({ pageLines: [`    fontSize: ${literal}`] })
+    );
+    assertEqual(parsedPage.pages[0].fontSize, expected, `page fontSize: ${literal} がそのまま保存されるべき`);
+    assertEqual(
+      parsedPage.pages[0].rulesets[0].fontSize,
+      expected,
+      `ruleset へ fontSize: ${literal} がそのまま継承されるべき`
+    );
+
+    const parsedRs = config.parseAndValidateConfig(
+      makeSinglePageYaml({ rulesetLines: [`        fontSize: ${literal}`] })
+    );
+    assertEqual(
+      parsedRs.pages[0].rulesets[0].fontSize,
+      expected,
+      `ruleset fontSize: ${literal} がそのまま保存されるべき`
+    );
+  }
+
+  const invalidFixtures = [
+    ['"14"', "数値文字列"],
+    ['"14px"', "px付き文字列"],
+    ["12.5", "小数"],
+    ["0", "0"],
+    ["-1", "負数"],
+    ["true", "真偽値"],
+    ["[]", "配列"],
+    ["{}", "オブジェクト"],
+    [".nan", "NaN"],
+    [".inf", "Infinity"],
+    ["-.inf", "-Infinity"],
+    ["9007199254740992", "MAX_SAFE_INTEGER + 1"],
+  ];
+
+  for (const [literal, desc] of invalidFixtures) {
+    assertThrows(
+      () => config.parseAndValidateConfig(makeSinglePageYaml({ pageLines: [`    fontSize: ${literal}`] })),
+      'ページ "テストページ": \'fontSize\' は 1 以上の安全な整数で指定してください。',
+      `page レベルの不正 fontSize (${desc}: ${literal}) はエラーであるべき`
+    );
+    assertThrows(
+      () => config.parseAndValidateConfig(makeSinglePageYaml({ rulesetLines: [`        fontSize: ${literal}`] })),
+      'ページ "テストページ" > ルールセット "画面構成説明": \'fontSize\' は 1 以上の安全な整数で指定してください。',
+      `ruleset レベルの不正 fontSize (${desc}: ${literal}) はエラーであるべき`
+    );
+  }
+});
+
 test("config: page / ruleset レベルの不正オプションおよび rule の不正 prefix / suffix / text は箇所付きエラーで中断する", () => {
   const { config } = createConfigEnv(jsyaml);
   assertThrows(
