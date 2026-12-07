@@ -8280,6 +8280,147 @@ test("integration: ルール別の text 指定と suffix が page / ruleset 継�
   );
 });
 
+test("integration: sidepanel sends inherited and overridden fontSize", () => {
+  const elements = [
+    new MockElement("a", { id: "a1", selectors: ["a"] }),
+    new MockElement("button", { id: "b1", selectors: ["button"] }),
+  ];
+  const contentEnv = createContentEnv(elements);
+  const sentMessages = [];
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "文字サイズページ"',
+    '    url_pattern: "/font"',
+    "    fontSize: 16",
+    "    rulesets:",
+    '      - name: "継承ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "null継承ルールセット"',
+    "        fontSize: null",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "上書きルールセット"',
+    "        fontSize: 28",
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => contentEnv.dispatchMessage(message),
+    {
+      tabUrl: "https://example.com/font",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "1回目の描画適用でメッセージが送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 16, "page の fontSize: 16 がペイロードへ渡されるべき");
+
+  sidepanelEnv.elements["ruleset-select"].value = "null継承ルールセット";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 2, "null継承ルールセット切替でメッセージが送信されるべき");
+  assertEqual(sentMessages[1].message.fontSize, 16, "ruleset fontSize: null は親 page の 16 をペイロードへ渡すべき");
+
+  sidepanelEnv.elements["ruleset-select"].value = "上書きルールセット";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 3, "上書きルールセット切替でメッセージが送信されるべき");
+  assertEqual(sentMessages[2].message.fontSize, 28, "ruleset の fontSize: 28 がペイロードへ渡されるべき");
+});
+
+test("sidepanel: displays content fontSize cap warning without treating it as error", () => {
+  const sentMessages = [];
+  const capWarning = "'fontSize' (300) が実効上限 (256px) を超えているため、実効 256px で描画しました。";
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "巨大フォントページ"',
+    '    url_pattern: "/large-font"',
+    "    rulesets:",
+    '      - name: "クランプ確認"',
+    "        fontSize: 300",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "ルール警告併用"',
+    "        fontSize: 300",
+    "        rules:",
+    '          - selector: "a"',
+    '            color: "not-a-color"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => {
+      if (message.type === "APPLY_ANNOTATIONS") {
+        return { ok: true, count: 1, warnings: [capWarning] };
+      }
+      return { ok: true };
+    },
+    {
+      tabUrl: "https://example.com/large-font",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "APPLY_ANNOTATIONS が1回送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 300, "256超の入力値 300 がそのまま送信されるべき");
+  assertEqual(
+    sidepanelEnv.storageData.annotationsYaml,
+    yamlText,
+    "256超の fontSize を含む YAML がブロックされず保存されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["warning-message"].textContent,
+    capWarning,
+    "content の 256px クランプ警告が warning 領域に表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["status-message"].textContent,
+    "クランプ確認 を適用しました（1 件の要素にオーバーレイを描画）。",
+    "警告があっても適用成功ステータスが表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "クランプ警告はエラー領域へ表示されないべき"
+  );
+
+  // ruleset.warnings と content response.warnings が重複なく1回だけ結合されること
+  sidepanelEnv.elements["ruleset-select"].value = "ルール警告併用";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  const warningLines = sidepanelEnv.elements["warning-message"].textContent.split("\n");
+  assertEqual(warningLines.length, 2, "ruleset.warnings と content warning が1回ずつ結合されるべき");
+  assertEqual(
+    warningLines[0].includes("不正な色"),
+    true,
+    "1件目は ruleset 側の色警告であるべき"
+  );
+  assertEqual(warningLines[1], capWarning, "2件目は content 側のクランプ警告であるべき");
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "警告併用時もエラー領域は空であるべき"
+  );
+});
+
 let passed = 0;
 let failed = 0;
 
