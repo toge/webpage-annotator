@@ -10,6 +10,7 @@ YAML 形式で指定した CSS セレクタに一致する DOM 要素へ、枠�
 - **ストレージ読込失敗時の誤上書き防止**: 保存済み設定の読み込みに失敗した場合は、既定値で上書きしてしまわないよう編集・適用をロックし、「再読み込み」または確認付きの「既定値で初期化」を要求します。
 - **サイドパネルでのルールセット切替**: 現在表示中の URL に一致するページパターン名・選択中ルールセット名を表示し、ドロップダウンからルールセットを切り替えると、既存のアノテーションをクリアして新しいルールセットのアノテーションへ即座に切り替えます。
 - **URL ごとの直前選択ルールセット記録**: URL 単位（ハッシュ `#` 以降を除く）で直前に選択したルールセット名を記録し、次回同じ URL を開いた際に復元します。該当ルールセットが削除されていた場合は、先頭のルールセットへ自動的にフォールバックします。
+- **CodeMirror 6 ベースの YAML コードエディタ**: サイドパネルのエディタで YAML シンタックスハイライト（キー・文字列・数値・真偽値・`null`・コメント・リスト記号 `-`）、行番号表示、`Tab` / `Shift+Tab` によるスペース 2 文字単位のインデント／アンインデント（単一行・複数行選択対応）、`Enter` 改行時のオートインデント維持を利用できます。
 - **ショートカットキー対応**: エディタ内で `Ctrl+Enter`（macOS は `Cmd+Enter`）を押して描画を適用できます。
 - **スクロール・リサイズ追従**: ウィンドウのリサイズやスクロール（ネストされたスクロールコンテナを含む）に合わせてオーバーレイ位置をリアルタイムに追従します。
 - **重複・非表示要素の自動除外**:
@@ -17,7 +18,7 @@ YAML 形式で指定した CSS セレクタに一致する DOM 要素へ、枠�
   - `display: none` の要素や、描画サイズが 0（幅または高さが 0 以下）の要素は自動的にスキップします。
 - **バッジ位置の自動調整**: 連番バッジは通常、枠線の左上外側に表示されます。要素が画面上端に近く外側へはみ出す場合は、自動的に枠線の左上内側へ配置を切り替えます。
 - **非破壊オーバーレイ**: オーバーレイには `pointer-events: none` を設定しているため、ページ本来のレイアウトやクリック操作を妨げません。
-- **ライト / ダークモード対応**: サイドパネル UI はブラウザ・OS の配色設定（`prefers-color-scheme`）に自動で追従します。
+- **ライト / ダークモード対応**: サイドパネル UI および YAML コードエディタの配色はブラウザ・OS の配色設定（`prefers-color-scheme`）に自動で追従します。
 
 ## 動作要件
 
@@ -165,21 +166,54 @@ pages:
 
 - `chrome://` ページや Chrome ウェブストアなど、Chrome のセキュリティ仕様によりスクリプト注入が禁止されているページでは動作しません。
 
+## 開発・ビルド・テスト手順
+
+ビルド済みバンドル（`lib/sidepanel-editor.bundle.js`）はリポジトリにコミットされているため、拡張機能をそのまま読み込んで利用する場合はビルド不要です。エディタ関連のソースコード（`src/editor/`）を変更した場合は、以下の手順でローカルバンドルを再生成してください。
+
+### エディタバンドルの再生成
+
+```bash
+npm install
+npm run build:editor
+# または npm run build
+```
+
+- `scripts/build-sidepanel-editor.mjs` が `esbuild` を用いて `src/editor/codemirror-editor.js` を単一の IIFE バンドル `lib/sidepanel-editor.bundle.js` へ出力します。
+- 生成物 `lib/sidepanel-editor.bundle.js` はコミット管理対象です（再生成後に差分が残らないことを確認してください）。
+- **Manifest V3 CSP 方針**: 外部 CDN からの読み込み、インラインスクリプト、`eval` / `new Function`、および `eval` 系 sourcemap は一切使用せず、ローカルスクリプトのみで完結する構成を維持しています（ビルド時に `eval()` / `new Function()` 混入チェックも自動実行されます）。
+
+### 自動テストの実行
+
+```bash
+gjs tests/run-tests.js
+# または npm test
+```
+
 ## ファイル構成
 
 ```text
 .
-├── manifest.json       # Chrome 拡張機能マニフェスト（Manifest V3）
-├── background.js       # サイドパネル制御およびストレージ更新直列化・リビジョン仲介 Service Worker
-├── sidepanel.html      # サイドパネル UI の HTML / CSS
-├── config.js           # YAML パース・バリデーション・URL マッチング・ルールセット解決
-├── sidepanel.js        # ストレージ管理・UI 同期・ルールセット切替・タブ通信
-├── content.js          # オーバーレイ（枠線・連番バッジ）描画・位置追従・クリア処理
+├── manifest.json                         # Chrome 拡張機能マニフェスト（Manifest V3）
+├── package.json                          # CodeMirror 6 / esbuild 依存定義とビルド・テストスクリプト
+├── package-lock.json                     # npm 依存ロックファイル
+├── background.js                         # サイドパネル制御およびストレージ更新直列化・リビジョン仲介 Service Worker
+├── sidepanel.html                        # サイドパネル UI の HTML / CSS（CodeMirror コンテナ配置）
+├── config.js                             # YAML パース・バリデーション・URL マッチング・ルールセット解決
+├── sidepanel.js                          # ストレージ管理・UI 同期・ルールセット切替・タブ通信・エディタアダプタ接続
+├── content.js                            # オーバーレイ（枠線・連番バッジ）描画・位置追従・クリア処理
+├── scripts/
+│   └── build-sidepanel-editor.mjs        # esbuild によるエディタローカルバンドル生成スクリプト
+├── src/
+│   └── editor/
+│       ├── codemirror-editor.js          # CodeMirror 6 構成（YAML ハイライト・テーマ・キーマップ）とバンドルエントリ
+│       ├── yaml-editor-adapter.js        # 本番用 YamlEditorAdapter 実装
+│       └── textarea-editor-adapter.js    # 非ブラウザ / gjs テスト用エディタアダプタ実装
 ├── lib/
-│   └── js-yaml.min.js  # YAML パーサライブラリ（js-yaml）
+│   ├── js-yaml.min.js                    # YAML パーサライブラリ（js-yaml）
+│   └── sidepanel-editor.bundle.js        # CodeMirror 6 + YAML 言語モードのローカルバンドル（コミット管理対象）
 ├── tests/
-│   └── run-tests.js    # 自動テストスイート（gjs）
-└── test.html           # 動作確認用サンプルページ
+│   └── run-tests.js                      # 自動テストスイート（gjs）
+└── test.html                             # 動作確認用サンプルページ
 ```
 
 ## ライセンス
