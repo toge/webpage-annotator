@@ -258,6 +258,7 @@
       align-items: center;
       font-weight: 600;
       font-size: 12px;
+      cursor: pointer;
     }
 
     .shortcut-hint {
@@ -266,29 +267,43 @@
       font-size: 11px;
     }
 
-    #yaml-input {
+    #yaml-editor {
       flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
       width: 100%;
       min-height: 160px;
-      padding: 10px;
       border: 1px solid var(--border);
       border-radius: 6px;
       background: var(--surface);
       color: var(--text);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      font-size: 12px;
-      line-height: 1.5;
-      resize: vertical;
-      tab-size: 2;
+      overflow: hidden;
     }
 
-    #yaml-input:focus {
+    #yaml-editor:focus-within {
       outline: 2px solid var(--primary);
       outline-offset: -1px;
     }
 
-    #yaml-input:disabled {
+    #yaml-editor .cm-editor {
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 160px;
+      outline: none;
+    }
+
+    #yaml-editor .cm-editor.cm-focused {
+      outline: none;
+    }
+
+    #yaml-editor.is-readonly {
       opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    #yaml-editor.is-readonly .cm-editor,
+    #yaml-editor.is-readonly .cm-content,
+    #yaml-editor.is-readonly .cm-gutters {
       cursor: not-allowed;
     }
 
@@ -421,11 +436,11 @@
     </section>
 
     <section class="editor-section">
-      <label class="editor-label" for="yaml-input">
+      <div id="yaml-editor-label" class="editor-label">
         <span>YAML設定</span>
         <span class="shortcut-hint">Ctrl+Enter で適用</span>
-      </label>
-      <textarea id="yaml-input" disabled spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      </div>
+      <div id="yaml-editor" class="yaml-editor is-readonly" role="region" aria-labelledby="yaml-editor-label" aria-readonly="true" data-readonly="true"></div>
     </section>
 
     <div class="actions">
@@ -440,6 +455,7 @@
 
   <script src="lib/js-yaml.min.js"></script>
   <script src="config.js"></script>
+  <script src="lib/sidepanel-editor.bundle.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>
