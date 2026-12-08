@@ -1679,6 +1679,282 @@ test("config: omitted url_pattern '.*' behaves as wildcard literal dot and only 
   );
 });
 
+test("config: URL pattern exact matching rejects trailing paths and different queries", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "areaトップ"',
+      '    url_pattern: "https://example.com/area"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "クエリpage1"',
+      '    url_pattern: "https://example.com/list?page=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area")?.name,
+    "areaトップ",
+    "完全一致する URL には一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area/detail"),
+    null,
+    "後続パス /area/detail は完全一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area?foo=1"),
+    null,
+    "未指定のクエリ付き URL は完全一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/list?page=1")?.name,
+    "クエリpage1",
+    "同一クエリの URL には一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/list?page=2"),
+    null,
+    "異なるクエリ ?page=2 は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/list?page=1&sort=asc"),
+    null,
+    "余分なクエリパラメータ付き URL は一致しないべき"
+  );
+});
+
+test("config: URL pattern ignores hash but rejects URL embedded in query", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "areaページ"',
+      '    url_pattern: "https://example.com/area"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "クエリ付きページ"',
+      '    url_pattern: "https://example.com/area?page=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area#a")?.name,
+    "areaページ",
+    "ハッシュ #a は除外されて一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area#b")?.name,
+    "areaページ",
+    "ハッシュ #b も除外されて同一ページに一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area?page=1#section2")?.name,
+    "クエリ付きページ",
+    "クエリを保持しつつハッシュのみ除外して一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://other.example/?next=https://example.com/area"),
+    null,
+    "別 URL のクエリ値内に部分出現する場合は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "#only-hash"),
+    null,
+    "ハッシュのみの不正 URL は null であるべき"
+  );
+});
+
+test("config: full match anchors alternation and pre-anchored regex as a group", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "選択構文"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "https://a\\\\.example/x|https://b\\\\.example/y"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "既存アンカー付き"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "^https://c\\\\.example/z$"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://a.example/x")?.name,
+    "選択構文",
+    "選択構文の左枝に完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://b.example/y")?.name,
+    "選択構文",
+    "選択構文の右枝に完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://a.example/x/extra"),
+    null,
+    "選択構文の左枝に後続パスがある場合は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://evil.example/?u=https://b.example/y"),
+    null,
+    "選択構文の右枝に前方テキストがある場合は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://c.example/z")?.name,
+    "既存アンカー付き",
+    "既存 ^...$ 付きパターンが完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://c.example/z#hash")?.name,
+    "既存アンカー付き",
+    "既存 ^...$ 付きパターンもハッシュ除外後に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://c.example/z/more"),
+    null,
+    "既存 ^...$ 付きパターンに後続パスがある場合は一致しないべき"
+  );
+
+  // 非キャプチャグループ脱出を試みる不正正規表現がラップで隠蔽されないこと
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        [
+          'version: "1.0"',
+          "pages:",
+          '  - name: "グループ脱出不正正規表現"',
+          '    url_pattern_type: "regex"',
+          '    url_pattern: "a)(?:b"',
+          "    rulesets:",
+          '      - name: "rs"',
+          "        rules:",
+          '          - selector: "a"',
+        ].join("\n")
+      ),
+    'ページ "グループ脱出不正正規表現": \'url_pattern\' の正規表現が不正です',
+    "^(?:...)$ ラップで不正な括弧が隠蔽されず構文エラーになるべき"
+  );
+});
+
+test("config: wildcard and regex both full-match normalized URL", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const wildcardParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "ワイルドカード完全一致"',
+      '    url_pattern_type: "wildcard"',
+      '    url_pattern: "https://example.com/items/*/view"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+  const regexParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "正規表現完全一致"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "https://example\\\\.com/items/.*/view"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  const testCases = [
+    ["https://example.com/items/42/view", true],
+    ["https://example.com/items/42/view#top", true],
+    ["https://example.com/items/42/view/edit", false],
+    ["https://example.com/items/42/view?tab=1", false],
+    ["https://other.example/?r=https://example.com/items/42/view", false],
+  ];
+  for (const [url, shouldMatch] of testCases) {
+    assertEqual(
+      config.findMatchingPage(wildcardParsed.pages, url) !== null,
+      shouldMatch,
+      `wildcard 完全一致判定 (${url}) は ${shouldMatch} であるべき`
+    );
+    assertEqual(
+      config.findMatchingPage(regexParsed.pages, url) !== null,
+      shouldMatch,
+      `regex 完全一致判定 (${url}) は ${shouldMatch} であるべき`
+    );
+  }
+
+  // 旧設定移行: 元 URL のハッシュは除いてエスケープし、(?:[?#].*)? を付けずに regex 出力する
+  const migrated = config.migrateLegacyConfigs([
+    {
+      key: "yamlConfig:https://example.com/docs/page#old-section",
+      url: "https://example.com/docs/page#old-section",
+      yaml: 'rules:\n  - selector: "button"\n',
+    },
+    {
+      key: "yamlConfig",
+      url: null,
+      yaml: 'rules:\n  - selector: "a"\n',
+    },
+  ]);
+
+  const rawDoc = jsyaml.load(migrated.yamlText);
+  assertEqual(
+    rawDoc.pages[0].url_pattern_type,
+    "regex",
+    "移行URL固有ページは url_pattern_type: 'regex' であるべき"
+  );
+  assertEqual(
+    rawDoc.pages[0].url_pattern,
+    "https://example\\.com/docs/page",
+    "移行URL固有ページはハッシュ除外・エスケープ済みで追加の (?:[?#].*)? を持たないべき"
+  );
+  assertEqual(rawDoc.pages[1].url_pattern_type, "regex", "移行共通ページは regex であるべき");
+  assertEqual(rawDoc.pages[1].url_pattern, ".*", "移行共通ページは '.*' であるべき");
+
+  const migratedParsed = config.parseAndValidateConfig(migrated.yamlText);
+  assertEqual(
+    config.findMatchingPage(migratedParsed.pages, "https://example.com/docs/page")?.name,
+    "移行: https://example.com/docs/page#old-section",
+    "ハッシュなし URL に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(migratedParsed.pages, "https://example.com/docs/page#new-section")?.name,
+    "移行: https://example.com/docs/page#old-section",
+    "別ハッシュの URL にも一致し元ハッシュを要求しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(migratedParsed.pages, "https://example.com/docs/page?q=1")?.name,
+    "移行された共通設定",
+    "別クエリの URL は URL固有ページに一致せず共通ページへフォールバックするべき"
+  );
+});
+
 test("config: resolveSelectedRuleset は保存名一致を優先し未記録・削除時は先頭へフォールバックする", () => {
   const { config } = createConfigEnv(jsyaml);
   const parsed = config.parseAndValidateConfig(
