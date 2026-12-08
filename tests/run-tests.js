@@ -1507,6 +1507,178 @@ test("config: regex mode compiles url_pattern as JavaScript RegExp and rejects i
   );
 });
 
+test("config: catch-all detection is URL pattern type aware", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(typeof config.isCatchAllPattern, "function", "isCatchAllPattern がエクスポートされるべき");
+
+  // wildcard (explicit / omitted / null)
+  assertEqual(config.isCatchAllPattern("*", "wildcard"), true, "wildcard '*' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("**", "wildcard"), true, "wildcard '**' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("***", "wildcard"), true, "wildcard '***' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("*"), true, "type 省略の '*' は wildcard catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("**", null), true, "type null の '**' は wildcard catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("a*b", "wildcard"), false, "wildcard 'a*b' は catch-all ではないべき");
+  assertEqual(config.isCatchAllPattern(".*"), false, "type 省略の '.*' は wildcard 扱いであり catch-all ではないべき");
+  assertEqual(config.isCatchAllPattern(".*", "wildcard"), false, "wildcard '.*' は catch-all ではないべき");
+  assertEqual(config.isCatchAllPattern("^.*$", "wildcard"), false, "wildcard '^.*$' は catch-all ではないべき");
+
+  // regex
+  assertEqual(config.isCatchAllPattern(".*", "regex"), true, "regex '.*' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("^.*$", "regex"), true, "regex '^.*$' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("^.*", "regex"), true, "regex '^.*' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("*", "regex"), false, "regex '*' は catch-all ではないべき");
+  assertEqual(
+    config.isCatchAllPattern("https://example\\.com/.*", "regex"),
+    false,
+    "特定ホスト付き regex は catch-all ではないべき"
+  );
+});
+
+test("config: legacy migration emits explicit regex URL pattern type", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const migrated = config.migrateLegacyConfigs([
+    {
+      key: "yamlConfig:https://example.com/area",
+      url: "https://example.com/area",
+      yaml: 'rules:\n  - selector: "button"\n    color: "#007AFF"\n',
+    },
+    {
+      key: "yamlConfig",
+      url: null,
+      yaml: 'rules:\n  - selector: "a"\n    color: "#FF3B30"\n',
+    },
+  ]);
+
+  const rawDoc = jsyaml.load(migrated.yamlText);
+  assertEqual(rawDoc.pages.length, 2, "URL固有ページと共通ページの2件が生成されるべき");
+  assertEqual(
+    rawDoc.pages[0].url_pattern_type,
+    "regex",
+    "URL固有の移行ページは明示的に url_pattern_type: 'regex' を出力するべき"
+  );
+  assertEqual(
+    rawDoc.pages[1].url_pattern_type,
+    "regex",
+    "共通の移行ページは明示的に url_pattern_type: 'regex' を出力するべき"
+  );
+  assertEqual(rawDoc.pages[1].url_pattern, ".*", "共通の移行ページは regex catch-all '.*' であるべき");
+
+  const parsed = config.parseAndValidateConfig(migrated.yamlText);
+  assertEqual(parsed.pages[0].urlPatternType, "regex", "パース後も URL固有ページは regex であるべき");
+  assertEqual(parsed.pages[1].urlPatternType, "regex", "パース後も共通ページは regex であるべき");
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area?x=1")?.name,
+    "移行: https://example.com/area",
+    "移行された URL固有ページがクエリ付きURLに一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "http://localhost:8080/other")?.name,
+    "移行された共通設定",
+    "移行された共通ページがドットを含まないURLにも一致するべき"
+  );
+
+  // 既存 YAML に type 省略の '.*'（wildcard 扱い）がある場合、catch-all 扱いせず共通ページを別生成する
+  const existingWithOmittedDotStar = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "ドット付きページ"',
+    '    url_pattern: ".*"',
+    "    rulesets:",
+    '      - name: "既存ルール"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+  const migratedWithOmittedDotStar = config.migrateLegacyConfigs(
+    [{ key: "yamlConfig", url: null, yaml: 'rules:\n  - selector: "h1"\n' }],
+    { existingYaml: existingWithOmittedDotStar }
+  );
+  const rawAfterDotStar = jsyaml.load(migratedWithOmittedDotStar.yamlText);
+  assertEqual(
+    rawAfterDotStar.pages.length,
+    2,
+    "type 省略の '.*' は wildcard 扱いであり catch-all 統合されないべき"
+  );
+  assertEqual(rawAfterDotStar.pages[1].url_pattern_type, "regex", "追加された共通ページは regex であるべき");
+  assertEqual(rawAfterDotStar.pages[1].url_pattern, ".*", "追加された共通ページは '.*' であるべき");
+
+  // 既存 YAML に wildcard catch-all '*' がある場合はそこへ統合し、URL固有ページを前へ挿入する
+  const migratedWithWildcardCatchAll = config.migrateLegacyConfigs(
+    [
+      {
+        key: "yamlConfig:https://example.com/only",
+        url: "https://example.com/only",
+        yaml: 'rules:\n  - selector: "button"\n',
+      },
+      {
+        key: "yamlConfig",
+        url: null,
+        yaml: 'rules:\n  - selector: "h2"\n',
+      },
+    ],
+    { existingYaml: config.DEFAULT_YAML }
+  );
+  const parsedWildcard = config.parseAndValidateConfig(migratedWithWildcardCatchAll.yamlText);
+  assertEqual(parsedWildcard.pages.length, 2, "既存 wildcard '*' へ共通設定が統合され合計2ページであるべき");
+  assertEqual(parsedWildcard.pages[0].name, "移行: https://example.com/only", "URL固有ページが先頭に来るべき");
+  assertEqual(parsedWildcard.pages[1].urlPattern, "*", "2番目が既存 wildcard '*' catch-all であるべき");
+  assertEqual(
+    parsedWildcard.pages[1].rulesets.some((rs) => rs.name === "移行された共通ルールセット"),
+    true,
+    "共通設定が既存 wildcard '*' ページへ統合されるべき"
+  );
+});
+
+test("config: omitted url_pattern '.*' behaves as wildcard literal dot and only matches all URLs with regex type", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const omittedParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "省略ドットアスタリスク"',
+      '    url_pattern: ".*"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+  assertEqual(omittedParsed.pages[0].urlPatternType, "wildcard", "type 省略の '.*' は wildcard として解釈されるべき");
+  assertEqual(
+    config.findMatchingPage(omittedParsed.pages, "https://example.com/area")?.name,
+    "省略ドットアスタリスク",
+    "リテラル '.' を含む URL には一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(omittedParsed.pages, "http://localhost:8080/area"),
+    null,
+    "リテラル '.' を含まない URL には一致しないべき"
+  );
+
+  const regexParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "明示regex全一致"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: ".*"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+  assertEqual(
+    config.findMatchingPage(regexParsed.pages, "https://example.com/area")?.name,
+    "明示regex全一致",
+    "regex '.*' はドットあり URL に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(regexParsed.pages, "http://localhost:8080/area")?.name,
+    "明示regex全一致",
+    "regex '.*' はドットなし URL にも一致するべき"
+  );
+});
+
 test("config: resolveSelectedRuleset は保存名一致を優先し未記録・削除時は先頭へフォールバックする", () => {
   const { config } = createConfigEnv(jsyaml);
   const parsed = config.parseAndValidateConfig(

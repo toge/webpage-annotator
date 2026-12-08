@@ -752,6 +752,7 @@
     URL_PATTERN_TYPE_REGEX,
     DEFAULT_URL_PATTERN_TYPE,
     DEFAULT_YAML,
+    isCatchAllPattern,
     parseAndValidateConfig,
     normalizeUrlKey,
     findMatchingPage,

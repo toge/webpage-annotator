@@ -4,7 +4,7 @@ YAML 形式で指定した CSS セレクタに一致する DOM 要素へ、枠�
 
 ## 主な機能
 
-- **単一 YAML での複数ページ・複数ルールセット管理**: 全ページ共通の 1 つの YAML 定義（`version` / `pages` / `rulesets` / `rules`）を `chrome.storage.local` に自動保存し、URL パターン（正規表現）ごとに複数の用途別アノテーション（画面構成説明・操作手順説明・操作結果説明など）を管理できます。
+- **単一 YAML での複数ページ・複数ルールセット管理**: 全ページ共通の 1 つの YAML 定義（`version` / `pages` / `rulesets` / `rules`）を `chrome.storage.local` に自動保存し、URL パターン（`wildcard` デフォルト / `regex` 選択可）ごとに複数の用途別アノテーション（画面構成説明・操作手順説明・操作結果説明など）を管理できます。
 - **複数ウィンドウ同期・競合保護**: `background.js` での更新直列化とリビジョン確認、`chrome.storage.onChanged` によるリアルタイム同期により、複数ウィンドウでサイドパネルを開いていても設定やルールセット選択のサイレント上書きを防ぎます。
 - **旧設定からの移行・エクスポート対応**: 旧バージョンの URL 単位キー（`yamlConfig` / `yamlConfig:*`）が保存されている場合、起動時に移行確認バナーを表示し、新形式への自動移行または JSON バックアップのエクスポートを明示的に選択できます。
 - **ストレージ読込失敗時の誤上書き防止**: 保存済み設定の読み込みに失敗した場合は、既定値で上書きしてしまわないよう編集・適用をロックし、「再読み込み」または確認付きの「既定値で初期化」を要求します。
@@ -53,7 +53,7 @@ YAML 形式で指定した CSS セレクタに一致する DOM 要素へ、枠�
 version: "1.0"
 pages:
   - name: "area定義一覧ページ"
-    url_pattern: "http://.*/area"
+    url_pattern: "http://*/area" # url_pattern_type 省略時は wildcard（* のみが任意文字列に一致）
     startNumber: 5 # 省略時は 1 から採番（ruleset 側で個別上書き可）
     numberingMode: "perRule" # "global"（省略時）または "perRule"（ruleset 側で個別上書き可）
     rounded: true # true: 角丸枠 / false（省略時）: 直角枠（ruleset 側で個別上書き可）
@@ -78,6 +78,13 @@ pages:
             color: "#00AA99"
             padding: 5
             prefix: "手順-"
+  - name: "正規表現で指定するページ"
+    url_pattern_type: "regex" # 明示指定時のみ JavaScript 正規表現として解釈
+    url_pattern: "https://example\\.com/(area|zone)/[0-9]+"
+    rulesets:
+      - name: "共通"
+        rules:
+          - selector: "button"
 ```
 
 ### ルート項目
@@ -92,7 +99,8 @@ pages:
 | キー | 必須 | 型 | デフォルト値 | 説明 |
 | --- | --- | --- | --- | --- |
 | `name` | 必須 | 文字列 | なし | サイドパネルに表示するページパターン名（空でない文字列） |
-| `url_pattern` | 必須 | 文字列 | なし | 現在のタブのフル URL と正規表現の部分一致で照合するパターン（複数一致時は先頭ページ優先） |
+| `url_pattern` | 必須 | 文字列 | なし | 現在のタブのフル URL と照合するパターン（`url_pattern_type` に従って解釈。複数一致時は先頭ページ優先） |
+| `url_pattern_type` | 任意 | 文字列 | `"wildcard"` | `url_pattern` の照合方式（`"wildcard"` または `"regex"`。未指定・`null` 時は `"wildcard"`） |
 | `startNumber` | 任意 | 整数 | `1` | ページ内の既定開始番号（`0` 以上の安全な整数） |
 | `numberingMode` | 任意 | 文字列 | `"global"` | ページ内の既定採番方式（`"global"`: 全体採番、`"perRule"`: ルールごとに採番） |
 | `rounded` | 任意 | 真偽値 | `false` | ページ内の既定枠線角丸設定（`true`: 角丸、`false`: 直角） |
@@ -123,7 +131,11 @@ pages:
 
 ### バリデーションとエラー時の挙動
 
-- YAML の構文エラー、`version` が `"1.0"`（または数値 `1`）以外の場合、`pages` / `rulesets` / `rules` の必須・型違反、`url_pattern` の不正な正規表現、同一ページ内でのルールセット名重複、`startNumber` / `numberingMode` / `rounded` / `fontSize` / `prefix` / `suffix` / `text` の不正な型・値、または有効ルール 0 件の場合は、該当するページ・ルールセット名付きのエラーを表示して処理を中断します。
+- YAML の構文エラー、`version` が `"1.0"`（または数値 `1`）以外の場合、`pages` / `rulesets` / `rules` の必須・型違反、`url_pattern_type` の不正な型・値（`"wildcard"` / `"regex"` 以外）、`url_pattern_type: "regex"` 指定時の不正な正規表現、同一ページ内でのルールセット名重複、`startNumber` / `numberingMode` / `rounded` / `fontSize` / `prefix` / `suffix` / `text` の不正な型・値、または有効ルール 0 件の場合は、該当するページ・ルールセット名付きのエラーを表示して処理を中断します。
+- `url_pattern_type` の詳細仕様と破壊的変更:
+  - **`"wildcard"`（既定値 / 未指定・`null` 時）**: `*` のみを特殊文字として扱い、`/` を含む 0 文字以上の任意文字列（正規表現の `.*` 相当）に一致します。`.` や `?` を含むその他の正規表現メタ文字（`. ? + ^ $ ( ) [ ] { } | \`）はすべてリテラル文字として自動エスケープされ、大文字・小文字を区別します。
+  - **`"regex"`**: `url_pattern` を従来どおり JavaScript の正規表現構文として解釈します。
+  - **破壊的変更（既存正規表現設定からの移行）**: `url_pattern_type` 省略時のデフォルトは従来の正規表現から `"wildcard"` へ変更されました。保存済みの `annotationsYaml` についても未指定時は `"wildcard"` として解釈され、自動的に旧正規表現へ変換は行いません（たとえば `url_pattern_type` を省略した `url_pattern: ".*"` はリテラルの `.` を含む URL にのみ一致し、全 URL 一致にはなりません）。既存の正規表現設定をそのまま使う場合は該当ページへ `url_pattern_type: "regex"` を追記するか、ワイルドカード表記（例: `url_pattern: "*"` や `url_pattern: "http://*/area"`）へ書き換えてください。なお、旧形式（`yamlConfig*`）からの自動移行で生成されるページには `url_pattern_type: "regex"` が自動で明示出力されます。
 - `fontSize` は `1` 以上の安全な整数（px 単位）のみを受理します（文字列・小数・`0` 以下・真偽値・配列・オブジェクト・安全整数上限超はエラー）。未指定または `null` の場合は `ruleset` → `page` → 既定値 `11` の順で継承します。
 - バッジの高さ・最小幅・左右余白および画面上端での内側 / 外側配置判定は `fontSize` に連動して自動調整されます（既定 `11` 指定時は従来どおり `height: 18px`、`min-width: 18px`、`padding: 0 5px` を維持します）。`256` を超える有効な整数が指定された場合も設定の保存・描画適用はブロックせず、入力値を保持したまま描画時は実効 `256px` へクランプし、警告領域に実効 `256px` で描画した旨の警告を 1 件表示します。
 - `prefix` / `suffix` / `text` などの必須型検証は `selector` 検証より先に実行されるため、不正な `selector` を含むルールであっても型違反は見逃されずエラーとなります。
