@@ -26,7 +26,8 @@
   const DEFAULT_NUMBERING_MODE = NUMBERING_MODE_GLOBAL;
   const VALID_NUMBERING_MODES = new Set([NUMBERING_MODE_GLOBAL, NUMBERING_MODE_PER_RULE]);
   const DEFAULT_ROUNDED = false;
-  const BADGE_HEIGHT = 18;
+  const DEFAULT_FONT_SIZE = 11;
+  const MAX_EFFECTIVE_FONT_SIZE = 256;
   const BORDER_WIDTH = 2;
   const ROUNDED_BORDER_RADIUS = 6;
   const ROUNDED_INNER_BADGE_RADIUS = Math.max(0, ROUNDED_BORDER_RADIUS - BORDER_WIDTH);
@@ -91,7 +92,7 @@
   };
 
   const applyBoxPosition = (item) => {
-    const { element, padding, rounded, boxEl, badgeEl } = item;
+    const { element, padding, rounded, badgeHeight, boxEl, badgeEl } = item;
     if (!isElementVisible(element)) {
       boxEl.style.display = "none";
       return;
@@ -102,6 +103,7 @@
     const boxTop = rect.top - padding;
     const boxWidth = rect.width + padding * 2;
     const boxHeight = rect.height + padding * 2;
+    const boxBottom = boxTop + boxHeight;
 
     boxEl.style.display = "block";
     boxEl.style.left = `${boxLeft}px`;
@@ -109,11 +111,31 @@
     boxEl.style.width = `${boxWidth}px`;
     boxEl.style.height = `${boxHeight}px`;
 
-    const isClippedAtTop = boxTop < BADGE_HEIGHT;
+    const isClippedAtTop = boxTop < badgeHeight;
     if (isClippedAtTop) {
-      badgeEl.style.top = "0px";
+      const viewportHeight =
+        typeof window.innerHeight === "number" &&
+        Number.isFinite(window.innerHeight) &&
+        window.innerHeight > 0
+          ? window.innerHeight
+          : null;
+      const visibleTop = Math.max(boxTop, 0);
+      const visibleBottom =
+        viewportHeight !== null ? Math.min(boxBottom, viewportHeight) : boxBottom;
+      const intersectsViewport = visibleBottom > visibleTop;
+      const innerOriginTop = boxTop + BORDER_WIDTH;
+      const relativeTop = boxTop < 0 ? Math.max(0, visibleTop - innerOriginTop) : 0;
+      const badgeViewportTop = innerOriginTop + relativeTop;
+      const badgeViewportBottom = badgeViewportTop + badgeHeight;
+      const fitsViewport =
+        viewportHeight === null || (badgeViewportTop >= 0 && badgeViewportBottom <= viewportHeight);
+      const fitsIntersection = boxTop >= 0 || badgeViewportBottom <= visibleBottom;
+
+      badgeEl.style.top = `${relativeTop}px`;
       badgeEl.style.bottom = "auto";
       badgeEl.style.left = "0px";
+      badgeEl.style.display =
+        intersectsViewport && fitsViewport && fitsIntersection ? "inline-flex" : "none";
       if (rounded) {
         boxEl.style.borderRadius = `${ROUNDED_BORDER_RADIUS}px`;
         badgeEl.style.borderRadius = `${ROUNDED_INNER_BADGE_RADIUS}px 0 3px 0`;
@@ -123,6 +145,7 @@
       }
       badgeEl.dataset.placement = "inside";
     } else {
+      badgeEl.style.display = "inline-flex";
       badgeEl.style.top = "auto";
       badgeEl.style.bottom = "100%";
       badgeEl.style.left = `-${BORDER_WIDTH}px`;
@@ -190,7 +213,21 @@
     }
   };
 
-  const createAnnotationElements = (label, color) => {
+  const computeBadgeMetrics = (fontSize) => {
+    const effectiveFontSize = Math.min(fontSize, MAX_EFFECTIVE_FONT_SIZE);
+    const height = Math.round((effectiveFontSize * 18) / DEFAULT_FONT_SIZE);
+    const minWidth = height;
+    const paddingX = Math.round((effectiveFontSize * 5) / DEFAULT_FONT_SIZE);
+    return {
+      effectiveFontSize,
+      height,
+      minWidth,
+      paddingX,
+      isCapped: fontSize > MAX_EFFECTIVE_FONT_SIZE,
+    };
+  };
+
+  const createAnnotationElements = (label, color, badgeMetrics) => {
     const labelText = String(label);
     const boxEl = document.createElement("div");
     boxEl.setAttribute("data-webpage-annotator-box", labelText);
@@ -213,21 +250,26 @@
       "display: inline-flex",
       "align-items: center",
       "justify-content: center",
-      `height: ${BADGE_HEIGHT}px`,
-      "min-width: 18px",
-      "padding: 0 5px",
+      `height: ${badgeMetrics.height}px`,
+      `min-width: ${badgeMetrics.minWidth}px`,
+      `padding: 0 ${badgeMetrics.paddingX}px`,
       "margin: 0",
       "border: 0",
       `background-color: ${color}`,
       "color: #FFFFFF",
       "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif",
-      "font-size: 11px",
+      `font-size: ${badgeMetrics.effectiveFontSize}px`,
       "font-weight: 700",
       "line-height: 1",
       "white-space: nowrap",
       "pointer-events: none",
       "user-select: none",
     ].join("; ");
+    badgeEl.style.display = "inline-flex";
+    badgeEl.style.height = `${badgeMetrics.height}px`;
+    badgeEl.style.minWidth = `${badgeMetrics.minWidth}px`;
+    badgeEl.style.padding = `0 ${badgeMetrics.paddingX}px`;
+    badgeEl.style.fontSize = `${badgeMetrics.effectiveFontSize}px`;
 
     boxEl.appendChild(badgeEl);
     return { boxEl, badgeEl };
@@ -292,8 +334,30 @@
       rounded = rawRounded;
     }
 
+    const rawFontSize = options ? options.fontSize : undefined;
+    let fontSize = DEFAULT_FONT_SIZE;
+    if (rawFontSize !== undefined && rawFontSize !== null) {
+      if (
+        typeof rawFontSize !== "number" ||
+        !Number.isSafeInteger(rawFontSize) ||
+        rawFontSize < 1
+      ) {
+        return {
+          ok: false,
+          error: "'fontSize' は 1 以上の安全な整数で指定してください。",
+        };
+      }
+      fontSize = rawFontSize;
+    }
+
     const seenElements = new Set();
     const warnings = [];
+    const badgeMetrics = computeBadgeMetrics(fontSize);
+    if (badgeMetrics.isCapped) {
+      warnings.push(
+        `'fontSize' (${fontSize}) が実効上限 (${MAX_EFFECTIVE_FONT_SIZE}px) を超えているため、実効 ${MAX_EFFECTIVE_FONT_SIZE}px で描画しました。`
+      );
+    }
     const matchedEntries = [];
     let globalNumberedCount = 0;
 
@@ -402,12 +466,13 @@
     const fragment = document.createDocumentFragment();
 
     for (const entry of matchedEntries) {
-      const { boxEl, badgeEl } = createAnnotationElements(entry.label, entry.color);
+      const { boxEl, badgeEl } = createAnnotationElements(entry.label, entry.color, badgeMetrics);
       const item = {
         element: entry.element,
         color: entry.color,
         padding: entry.padding,
         rounded,
+        badgeHeight: badgeMetrics.height,
         index: entry.index,
         label: entry.label,
         boxEl,
@@ -463,6 +528,7 @@
             startNumber: message.startNumber,
             numberingMode: message.numberingMode,
             rounded: message.rounded,
+            fontSize: message.fontSize,
           });
           sendResponse(result);
         } catch (error) {

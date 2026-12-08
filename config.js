@@ -15,6 +15,7 @@
   const DEFAULT_NUMBERING_MODE = NUMBERING_MODE_GLOBAL;
   const VALID_NUMBERING_MODES = new Set([NUMBERING_MODE_GLOBAL, NUMBERING_MODE_PER_RULE]);
   const DEFAULT_ROUNDED = false;
+  const DEFAULT_FONT_SIZE = 11;
 
   const DEFAULT_YAML = [
     'version: "1.0"',
@@ -111,6 +112,16 @@
     }
     if (typeof rawValue !== "boolean") {
       throw new Error(`${label}: 'rounded' は真偽値（true または false）で指定してください。`);
+    }
+    return rawValue;
+  };
+
+  const resolveFontSize = (rawValue, fallback, label) => {
+    if (rawValue === undefined || rawValue === null) {
+      return fallback;
+    }
+    if (typeof rawValue !== "number" || !Number.isSafeInteger(rawValue) || rawValue < 1) {
+      throw new Error(`${label}: 'fontSize' は 1 以上の安全な整数で指定してください。`);
     }
     return rawValue;
   };
@@ -286,6 +297,7 @@
         pageLabel
       );
       const rounded = resolveRounded(rawPage.rounded, DEFAULT_ROUNDED, pageLabel);
+      const fontSize = resolveFontSize(rawPage.fontSize, DEFAULT_FONT_SIZE, pageLabel);
 
       if (!Array.isArray(rawPage.rulesets)) {
         throw new Error(`${pageLabel}: 'rulesets' は配列で指定してください。`);
@@ -319,6 +331,7 @@
           rulesetLabel
         );
         const rsRounded = resolveRounded(rawRuleset.rounded, rounded, rulesetLabel);
+        const rsFontSize = resolveFontSize(rawRuleset.fontSize, fontSize, rulesetLabel);
         const { rules, warnings } = parseRules(rawRuleset.rules, rulesetLabel, selectorValidator);
 
         return {
@@ -326,6 +339,7 @@
           startNumber: rsStartNumber,
           numberingMode: rsNumberingMode,
           rounded: rsRounded,
+          fontSize: rsFontSize,
           rules,
           warnings,
         };
@@ -338,6 +352,7 @@
         startNumber,
         numberingMode,
         rounded,
+        fontSize,
         rulesets,
       };
     });
@@ -689,6 +704,7 @@
     NUMBERING_MODE_PER_RULE,
     DEFAULT_NUMBERING_MODE,
     DEFAULT_ROUNDED,
+    DEFAULT_FONT_SIZE,
     DEFAULT_YAML,
     parseAndValidateConfig,
     normalizeUrlKey,

@@ -56,6 +56,7 @@ pages:
     startNumber: 5 # 省略時は 1 から採番（ruleset 側で個別上書き可）
     numberingMode: "perRule" # "global"（省略時）または "perRule"（ruleset 側で個別上書き可）
     rounded: true # true: 角丸枠 / false（省略時）: 直角枠（ruleset 側で個別上書き可）
+    fontSize: 12 # バッジ文字サイズ（px、1以上の安全な整数。省略時は 11、ruleset 側で個別上書き可）
     rulesets:
       - name: "画面構成説明"
         rules:
@@ -70,6 +71,7 @@ pages:
       - name: "操作手順説明"
         startNumber: 1
         numberingMode: "global"
+        fontSize: 18 # 親 page の fontSize を個別上書き
         rules:
           - selector: "form button"
             color: "#00AA99"
@@ -93,6 +95,7 @@ pages:
 | `startNumber` | 任意 | 整数 | `1` | ページ内の既定開始番号（`0` 以上の安全な整数） |
 | `numberingMode` | 任意 | 文字列 | `"global"` | ページ内の既定採番方式（`"global"`: 全体採番、`"perRule"`: ルールごとに採番） |
 | `rounded` | 任意 | 真偽値 | `false` | ページ内の既定枠線角丸設定（`true`: 角丸、`false`: 直角） |
+| `fontSize` | 任意 | 整数 | `11` | ページ内の既定バッジ文字サイズ（単位: px、`1` 以上の安全な整数。描画時の実効上限は `256px`） |
 | `rulesets` | 必須 | 配列 | なし | 名前付きルールセットの配列（1 件以上必須） |
 
 ### ルールセット項目（`pages[].rulesets[]`）
@@ -103,6 +106,7 @@ pages:
 | `startNumber` | 任意 | 整数 | 親 `page` の値 | 開始番号の個別上書き（未指定 / `null` 時は親 `page` の値を継承） |
 | `numberingMode` | 任意 | 文字列 | 親 `page` の値 | 採番方式の個別上書き（未指定 / `null` 時は親 `page` の値を継承） |
 | `rounded` | 任意 | 真偽値 | 親 `page` の値 | 角丸設定の個別上書き（未指定 / `null` 時は親 `page` の値を継承） |
+| `fontSize` | 任意 | 整数 | 親 `page` の値 | バッジ文字サイズの個別上書き（`1` 以上の安全な整数。未指定 / `null` 時は親 `page` の値を継承） |
 | `rules` | 必須 | 配列 | なし | 描画ルールの配列（有効なルールが 1 件以上必須） |
 
 ### ルール項目（`pages[].rulesets[].rules[]`）
@@ -118,7 +122,9 @@ pages:
 
 ### バリデーションとエラー時の挙動
 
-- YAML の構文エラー、`version` が `"1.0"`（または数値 `1`）以外の場合、`pages` / `rulesets` / `rules` の必須・型違反、`url_pattern` の不正な正規表現、同一ページ内でのルールセット名重複、`startNumber` / `numberingMode` / `rounded` / `prefix` / `suffix` / `text` の不正な型・値、または有効ルール 0 件の場合は、該当するページ・ルールセット名付きのエラーを表示して処理を中断します。
+- YAML の構文エラー、`version` が `"1.0"`（または数値 `1`）以外の場合、`pages` / `rulesets` / `rules` の必須・型違反、`url_pattern` の不正な正規表現、同一ページ内でのルールセット名重複、`startNumber` / `numberingMode` / `rounded` / `fontSize` / `prefix` / `suffix` / `text` の不正な型・値、または有効ルール 0 件の場合は、該当するページ・ルールセット名付きのエラーを表示して処理を中断します。
+- `fontSize` は `1` 以上の安全な整数（px 単位）のみを受理します（文字列・小数・`0` 以下・真偽値・配列・オブジェクト・安全整数上限超はエラー）。未指定または `null` の場合は `ruleset` → `page` → 既定値 `11` の順で継承します。
+- バッジの高さ・最小幅・左右余白および画面上端での内側 / 外側配置判定は `fontSize` に連動して自動調整されます（既定 `11` 指定時は従来どおり `height: 18px`、`min-width: 18px`、`padding: 0 5px` を維持します）。`256` を超える有効な整数が指定された場合も設定の保存・描画適用はブロックせず、入力値を保持したまま描画時は実効 `256px` へクランプし、警告領域に実効 `256px` で描画した旨の警告を 1 件表示します。
 - `prefix` / `suffix` / `text` などの必須型検証は `selector` 検証より先に実行されるため、不正な `selector` を含むルールであっても型違反は見逃されずエラーとなります。
 - 個別ルール内の不正な CSS セレクタやオブジェクトでないエントリは警告を記録してスキップし、残りの有効なルールを適用します。
 - `color` は文字列のみ、`padding` は 0 以上の有限数値のみを受理します（配列・真偽値・数値文字列などの暗黙変換は行いません）。型不正・不正な色・負数が指定された場合は、警告を記録したうえでデフォルト値（`#FF3B30` / `0`）を使用します。

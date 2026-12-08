@@ -722,6 +722,7 @@ const createContentEnv = (pageElements = [], options = {}) => {
 
   const mockWindow = {
     location: options.href !== undefined ? { href: options.href } : undefined,
+    innerHeight: options.innerHeight !== undefined ? options.innerHeight : 800,
     getComputedStyle: (el) => ({ display: el._computedDisplay || "block" }),
     requestAnimationFrame: (cb) => {
       cb();
@@ -1021,6 +1022,126 @@ test("config: startNumber / numberingMode / rounded は page を既定とし rul
   assertEqual(overridden.startNumber, 0, "ruleset の startNumber: 0 で上書きできるべき");
   assertEqual(overridden.numberingMode, "global", "ruleset の numberingMode: global で上書きできるべき");
   assertEqual(overridden.rounded, false, "ruleset の rounded: false で上書きできるべき");
+});
+
+test("config: fontSize defaults to 11 and inherits page value when ruleset is omitted or null", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(config.DEFAULT_FONT_SIZE, 11, "DEFAULT_FONT_SIZE は 11 であるべき");
+
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "既定ページ"',
+    '    url_pattern: "/default"',
+    "    rulesets:",
+    '      - name: "未指定ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "nullページ"',
+    '    url_pattern: "/null"',
+    "    fontSize: null",
+    "    rulesets:",
+    '      - name: "null継承ルールセット"',
+    "        fontSize: null",
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "継承ページ"',
+    '    url_pattern: "/inherit"',
+    "    fontSize: 16",
+    "    rulesets:",
+    '      - name: "未指定で継承"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "nullで継承"',
+    "        fontSize:",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "個別上書き"',
+    "        fontSize: 24",
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const parsed = config.parseAndValidateConfig(yamlText);
+  assertEqual(parsed.pages[0].fontSize, 11, "page 未指定時の fontSize は 11 であるべき");
+  assertEqual(parsed.pages[0].rulesets[0].fontSize, 11, "ruleset 未指定時はデフォルト 11 であるべき");
+
+  assertEqual(parsed.pages[1].fontSize, 11, "page fontSize: null 時は 11 へフォールバックするべき");
+  assertEqual(parsed.pages[1].rulesets[0].fontSize, 11, "ruleset fontSize: null 時は親 page の 11 を継承するべき");
+
+  assertEqual(parsed.pages[2].fontSize, 16, "page の fontSize: 16 が解決されるべき");
+  const [inherited, nullInherited, overridden] = parsed.pages[2].rulesets;
+  assertEqual(inherited.fontSize, 16, "ruleset 未指定時は親 page の fontSize を継承するべき");
+  assertEqual(nullInherited.fontSize, 16, "ruleset fontSize: null 時は親 page の fontSize を継承するべき");
+  assertEqual(overridden.fontSize, 24, "ruleset の fontSize 指定で個別上書きできるべき");
+});
+
+test("config: fontSize rejects non-positive non-integers and unsafe values", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(
+    config.DEFAULT_YAML.includes("fontSize"),
+    false,
+    "DEFAULT_YAML には fontSize を含めず既定 11 運用を維持するべき"
+  );
+  const defaultParsed = config.parseAndValidateConfig(config.DEFAULT_YAML);
+  assertEqual(defaultParsed.pages[0].fontSize, 11, "DEFAULT_YAML の page fontSize は 11 であるべき");
+  assertEqual(defaultParsed.pages[0].rulesets[0].fontSize, 11, "DEFAULT_YAML の ruleset fontSize は 11 であるべき");
+
+  const validFixtures = [
+    ["1", 1],
+    ["256", 256],
+    ["257", 257],
+    ["1000", 1000],
+    ["9007199254740991", Number.MAX_SAFE_INTEGER],
+  ];
+  for (const [literal, expected] of validFixtures) {
+    const parsedPage = config.parseAndValidateConfig(
+      makeSinglePageYaml({ pageLines: [`    fontSize: ${literal}`] })
+    );
+    assertEqual(parsedPage.pages[0].fontSize, expected, `page fontSize: ${literal} がそのまま保存されるべき`);
+    assertEqual(
+      parsedPage.pages[0].rulesets[0].fontSize,
+      expected,
+      `ruleset へ fontSize: ${literal} がそのまま継承されるべき`
+    );
+
+    const parsedRs = config.parseAndValidateConfig(
+      makeSinglePageYaml({ rulesetLines: [`        fontSize: ${literal}`] })
+    );
+    assertEqual(
+      parsedRs.pages[0].rulesets[0].fontSize,
+      expected,
+      `ruleset fontSize: ${literal} がそのまま保存されるべき`
+    );
+  }
+
+  const invalidFixtures = [
+    ['"14"', "数値文字列"],
+    ['"14px"', "px付き文字列"],
+    ["12.5", "小数"],
+    ["0", "0"],
+    ["-1", "負数"],
+    ["true", "真偽値"],
+    ["[]", "配列"],
+    ["{}", "オブジェクト"],
+    [".nan", "NaN"],
+    [".inf", "Infinity"],
+    ["-.inf", "-Infinity"],
+    ["9007199254740992", "MAX_SAFE_INTEGER + 1"],
+  ];
+
+  for (const [literal, desc] of invalidFixtures) {
+    assertThrows(
+      () => config.parseAndValidateConfig(makeSinglePageYaml({ pageLines: [`    fontSize: ${literal}`] })),
+      'ページ "テストページ": \'fontSize\' は 1 以上の安全な整数で指定してください。',
+      `page レベルの不正 fontSize (${desc}: ${literal}) はエラーであるべき`
+    );
+    assertThrows(
+      () => config.parseAndValidateConfig(makeSinglePageYaml({ rulesetLines: [`        fontSize: ${literal}`] })),
+      'ページ "テストページ" > ルールセット "画面構成説明": \'fontSize\' は 1 以上の安全な整数で指定してください。',
+      `ruleset レベルの不正 fontSize (${desc}: ${literal}) はエラーであるべき`
+    );
+  }
 });
 
 test("config: page / ruleset レベルの不正オプションおよび rule の不正 prefix / suffix / text は箇所付きエラーで中断する", () => {
@@ -7959,6 +8080,281 @@ for (const [label, invalidValue] of [
   });
 }
 
+test("content: fontSize accepts null/default and safe integers and rejects invalid values", () => {
+  const validOptionsList = [
+    ["未指定", undefined],
+    ["null", { fontSize: null }],
+    ["1", { fontSize: 1 }],
+    ["256", { fontSize: 256 }],
+    ["MAX_SAFE_INTEGER", { fontSize: Number.MAX_SAFE_INTEGER }],
+  ];
+  for (const [label, opts] of validOptionsList) {
+    const elements = [new MockElement("a", { id: "a1", selectors: ["a"] })];
+    const { engine, document } = createContentEnv(elements);
+    const res =
+      opts === undefined
+        ? engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }])
+        : engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], opts);
+    assertEqual(res.ok, true, `有効な fontSize (${label}) は ok: true であるべき`);
+    assertEqual(res.count, 1, `有効な fontSize (${label}) は 1 件描画されるべき`);
+    assertEqual(
+      document.getElementById("__webpage-annotator-overlay-root") !== null,
+      true,
+      `有効な fontSize (${label}) はオーバーレイを生成するべき`
+    );
+  }
+
+  const invalidValues = [
+    ["文字列 '14'", "14"],
+    ["文字列 '14px'", "14px"],
+    ["0", 0],
+    ["負数 -1", -1],
+    ["小数 12.5", 12.5],
+    ["真偽値 true", true],
+    ["配列", []],
+    ["オブジェクト", {}],
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+    ["-Infinity", -Infinity],
+    ["MAX_SAFE_INTEGER + 1", Number.MAX_SAFE_INTEGER + 1],
+  ];
+  for (const [label, invalidFontSize] of invalidValues) {
+    const elements = [new MockElement("a", { id: "a1", selectors: ["a"] })];
+    const { engine, document, dispatchMessage } = createContentEnv(elements);
+    let createElCalls = 0;
+    const origCreateElement = document.createElement;
+    document.createElement = (tag) => {
+      createElCalls += 1;
+      return origCreateElement(tag);
+    };
+
+    const res = engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], {
+      fontSize: invalidFontSize,
+    });
+    assertEqual(res.ok, false, `不正な fontSize (${label}) は ok: false であるべき`);
+    assertEqual(
+      res.error,
+      "'fontSize' は 1 以上の安全な整数で指定してください。",
+      `不正な fontSize (${label}) は期待するエラーメッセージを返すべき`
+    );
+    assertEqual(
+      document.getElementById("__webpage-annotator-overlay-root"),
+      null,
+      `不正な fontSize (${label}) ではオーバーレイが生成されないべき`
+    );
+    assertEqual(
+      createElCalls,
+      0,
+      `不正な fontSize (${label}) では createAnnotationElements / overlay 生成が走らないべき`
+    );
+
+    const msgRes = dispatchMessage({
+      type: "APPLY_ANNOTATIONS",
+      rules: [{ selector: "a", color: "#FF3B30", padding: 0 }],
+      fontSize: invalidFontSize,
+    });
+    assertEqual(msgRes.ok, false, `APPLY_ANNOTATIONS 経由の不正 fontSize (${label}) も ok: false であるべき`);
+    assertEqual(
+      document.getElementById("__webpage-annotator-overlay-root"),
+      null,
+      `APPLY_ANNOTATIONS 経由の不正 fontSize (${label}) でもオーバーレイが生成されないべき`
+    );
+    assertEqual(
+      createElCalls,
+      0,
+      `APPLY_ANNOTATIONS 経由の不正 fontSize (${label}) でも要素生成が走らないべき`
+    );
+  }
+});
+
+test("content: badge CSS uses scaled effective fontSize and preserves 11px defaults", () => {
+  const cases = [
+    { label: "未指定", options: undefined, effective: 11, height: 18, paddingX: 5, expectWarning: false },
+    { label: "1", options: { fontSize: 1 }, effective: 1, height: 2, paddingX: 0, expectWarning: false },
+    { label: "11", options: { fontSize: 11 }, effective: 11, height: 18, paddingX: 5, expectWarning: false },
+    { label: "22", options: { fontSize: 22 }, effective: 22, height: 36, paddingX: 10, expectWarning: false },
+    { label: "256", options: { fontSize: 256 }, effective: 256, height: 419, paddingX: 116, expectWarning: false },
+    { label: "257", options: { fontSize: 257 }, effective: 256, height: 419, paddingX: 116, expectWarning: true },
+    { label: "1000", options: { fontSize: 1000 }, effective: 256, height: 419, paddingX: 116, expectWarning: true },
+    {
+      label: "MAX_SAFE_INTEGER",
+      options: { fontSize: Number.MAX_SAFE_INTEGER },
+      effective: 256,
+      height: 419,
+      paddingX: 116,
+      expectWarning: true,
+    },
+  ];
+
+  for (const tc of cases) {
+    const elements = [
+      new MockElement("a", { id: "a1", selectors: ["a"], rect: { left: 20, top: 450, width: 100, height: 24 } }),
+      new MockElement("a", { id: "a2", selectors: ["a"], rect: { left: 20, top: 500, width: 100, height: 24 } }),
+    ];
+    const { engine, document } = createContentEnv(elements, { innerHeight: 1000 });
+    const res =
+      tc.options === undefined
+        ? engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }])
+        : engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], tc.options);
+
+    assertEqual(res.ok, true, `fontSize=${tc.label} は ok: true であるべき`);
+    assertEqual(res.count, 2, `fontSize=${tc.label} は 2 件描画されるべき`);
+    assertEqual(
+      res.warnings.length,
+      tc.expectWarning ? 1 : 0,
+      `fontSize=${tc.label} の警告件数は ${tc.expectWarning ? 1 : 0} 件（要素数に依らず最大1件）であるべき`
+    );
+    if (tc.expectWarning) {
+      assertEqual(
+        res.warnings[0].includes("256px"),
+        true,
+        `fontSize=${tc.label} の警告には実効上限 256px が含まれるべき`
+      );
+    }
+
+    const container = document.getElementById("__webpage-annotator-overlay-root");
+    const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+    assertEqual(badges.length, 2, `fontSize=${tc.label} はバッジ 2 件を生成するべき`);
+    for (const badge of badges) {
+      assertEqual(badge.style.fontSize, `${tc.effective}px`, `fontSize=${tc.label} の badge.style.fontSize`);
+      assertEqual(badge.style.height, `${tc.height}px`, `fontSize=${tc.label} の badge.style.height`);
+      assertEqual(badge.style.minWidth, `${tc.height}px`, `fontSize=${tc.label} の badge.style.minWidth`);
+      assertEqual(badge.style.padding, `0 ${tc.paddingX}px`, `fontSize=${tc.label} の badge.style.padding`);
+      assertEqual(
+        badge.style.cssText.includes(`font-size: ${tc.effective}px`),
+        true,
+        `fontSize=${tc.label} の cssText に font-size が含まれるべき`
+      );
+      assertEqual(
+        badge.style.cssText.includes(`height: ${tc.height}px`),
+        true,
+        `fontSize=${tc.label} の cssText に height が含まれるべき`
+      );
+      assertEqual(
+        badge.style.cssText.includes(`min-width: ${tc.height}px`),
+        true,
+        `fontSize=${tc.label} の cssText に min-width が含まれるべき`
+      );
+      assertEqual(
+        badge.style.cssText.includes(`padding: 0 ${tc.paddingX}px`),
+        true,
+        `fontSize=${tc.label} の cssText に padding が含まれるべき`
+      );
+    }
+  }
+
+  // マッチ0件でも256超のクランプ警告は1件返る
+  const emptyEnv = createContentEnv([]);
+  const emptyRes = emptyEnv.engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], {
+    fontSize: 300,
+  });
+  assertEqual(emptyRes.ok, true, "マッチ0件でも ok: true であるべき");
+  assertEqual(emptyRes.count, 0, "マッチ0件の count は 0 であるべき");
+  assertEqual(emptyRes.warnings.length, 1, "マッチ0件でも 256px クランプ警告が 1 件返るべき");
+});
+
+test("content: font-aware badge placement remains visible at viewport boundaries", () => {
+  // fontSize: 22 -> badgeHeight = Math.round(22 * 18 / 11) = 36
+  const badgeHeight = 36;
+  const shortEl = new MockElement("a", {
+    id: "short",
+    selectors: ["a"],
+    rect: { left: 20, top: badgeHeight, width: 100, height: 24 },
+  });
+  const tallEl = new MockElement("div", {
+    id: "tall",
+    selectors: ["div"],
+    rect: { left: 20, top: 100, width: 100, height: 200 },
+  });
+  const { engine, document, window: mockWindow } = createContentEnv([shortEl, tallEl], {
+    innerHeight: 800,
+  });
+
+  const res = engine.applyAnnotations(
+    [
+      { selector: "a", color: "#FF3B30", padding: 0 },
+      { selector: "div", color: "#007AFF", padding: 0 },
+    ],
+    { fontSize: 22 }
+  );
+  assertEqual(res.ok, true, "ok は true であるべき");
+
+  const container = document.getElementById("__webpage-annotator-overlay-root");
+  const [shortBadge, tallBadge] = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+
+  // 1) boxTop === badgeHeight は outside
+  assertEqual(shortBadge.dataset.placement, "outside", "boxTop === badgeHeight は outside であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "outside 時は表示されるべき");
+
+  // 2) boxTop === badgeHeight - 1 は inside
+  shortEl._rect = { left: 20, top: badgeHeight - 1, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "boxTop === badgeHeight - 1 は inside であるべき");
+  assertEqual(shortBadge.style.top, "0px", "boxTop >= 0 の inside 時は top: 0px であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "boxTop === badgeHeight - 1 は表示されるべき");
+
+  // 3) boxTop === 0 は inside かつ表示
+  shortEl._rect = { left: 20, top: 0, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "boxTop === 0 は inside であるべき");
+  assertEqual(shortBadge.style.top, "0px", "boxTop === 0 の inside 時は top: 0px であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "boxTop === 0 は表示されるべき");
+
+  // 4) boxTop === -1 で viewport 交差部 [0, 23] に badgeHeight=36 が収まらない場合は非表示
+  shortEl._rect = { left: 20, top: -1, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "boxTop === -1 は inside 扱いであるべき");
+  assertEqual(
+    shortBadge.style.display,
+    "none",
+    "boxTop === -1 で viewport 交差部にバッジが収まらない場合は非表示であるべき"
+  );
+
+  // 5) 完全に viewport 外（上側）へ出た場合も非表示
+  shortEl._rect = { left: 20, top: -100, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.style.display, "none", "完全に viewport 外の box はバッジ非表示であるべき");
+
+  // 6) 正位置（inside / outside）へ戻ると再表示される
+  shortEl._rect = { left: 20, top: 10, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "正位置(10)復帰時は inside であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "正位置(10)復帰時は再表示されるべき");
+  assertEqual(shortBadge.style.top, "0px", "正位置(10)復帰時は top: 0px であるべき");
+
+  shortEl._rect = { left: 20, top: badgeHeight + 10, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "outside", "十分な下方位置復帰時は outside であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "outside 復帰時も再表示されるべき");
+
+  // 7) 背の高い box が上端をはみ出しても交差部に収まれば相対 top で viewport 内に維持される
+  tallEl._rect = { left: 20, top: -20, width: 100, height: 200 };
+  engine.updateAllPositions();
+  assertEqual(tallBadge.dataset.placement, "inside", "上端超過の tall box は inside であるべき");
+  assertEqual(tallBadge.style.top, "18px", "上端 -20 (border 2px) 時は viewport 上端へ合わせる相対 top 18px であるべき");
+  assertEqual(tallBadge.style.display, "inline-flex", "交差部 [0, 180] に収まるため表示されるべき");
+
+  // 8) さらにスクロールして交差部 [0, 30] < badgeHeight(36) になったら非表示、戻ると再表示
+  tallEl._rect = { left: 20, top: -170, width: 100, height: 200 };
+  engine.updateAllPositions();
+  assertEqual(tallBadge.style.display, "none", "交差部に収まらなくなったら非表示であるべき");
+
+  tallEl._rect = { left: 20, top: 50, width: 100, height: 200 };
+  engine.updateAllPositions();
+  assertEqual(tallBadge.dataset.placement, "outside", "正位置へ戻ると outside になるべき");
+  assertEqual(tallBadge.style.display, "inline-flex", "正位置へ戻ると再表示されるべき");
+
+  // 9) viewport 自体がバッジ高さより小さい inside ケースは非表示、拡大すると再表示
+  mockWindow.innerHeight = 30;
+  shortEl._rect = { left: 20, top: 0, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.style.display, "none", "viewport 内にバッジが収まらない場合は非表示であるべき");
+
+  mockWindow.innerHeight = 800;
+  engine.updateAllPositions();
+  assertEqual(shortBadge.style.display, "inline-flex", "viewport 復帰後は再表示されるべき");
+});
+
 // --- 結合テスト: sidepanel.js -> content.js ---
 
 test("integration: 描画適用とドロップダウン切替で既存オーバーレイをクリアして別ルールセットへ切り替える", () => {
@@ -8157,6 +8553,215 @@ test("integration: ルール別の text 指定と suffix が page / ruleset 継�
     boxes.map((b) => b.getAttribute("data-webpage-annotator-box")),
     expectedLabels,
     "box 属性も期待するラベルと一致するべき"
+  );
+});
+
+test("integration: sidepanel sends inherited and overridden fontSize", () => {
+  const elements = [
+    new MockElement("a", { id: "a1", selectors: ["a"] }),
+    new MockElement("button", { id: "b1", selectors: ["button"] }),
+  ];
+  const contentEnv = createContentEnv(elements);
+  const sentMessages = [];
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "文字サイズページ"',
+    '    url_pattern: "/font"',
+    "    fontSize: 16",
+    "    rulesets:",
+    '      - name: "継承ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "null継承ルールセット"',
+    "        fontSize: null",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "上書きルールセット"',
+    "        fontSize: 28",
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => contentEnv.dispatchMessage(message),
+    {
+      tabUrl: "https://example.com/font",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "1回目の描画適用でメッセージが送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 16, "page の fontSize: 16 がペイロードへ渡されるべき");
+
+  sidepanelEnv.elements["ruleset-select"].value = "null継承ルールセット";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 2, "null継承ルールセット切替でメッセージが送信されるべき");
+  assertEqual(sentMessages[1].message.fontSize, 16, "ruleset fontSize: null は親 page の 16 をペイロードへ渡すべき");
+
+  sidepanelEnv.elements["ruleset-select"].value = "上書きルールセット";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 3, "上書きルールセット切替でメッセージが送信されるべき");
+  assertEqual(sentMessages[2].message.fontSize, 28, "ruleset の fontSize: 28 がペイロードへ渡されるべき");
+
+  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
+  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+  assertEqual(badges[0].style.fontSize, "28px", "上書きされた fontSize: 28 が実際のバッジへ反映されるべき");
+});
+
+test("integration: fontSize > 256 saves YAML, clamps badge to 256px, and shows content warning in sidepanel", () => {
+  const elements = [
+    new MockElement("a", {
+      id: "a1",
+      selectors: ["a"],
+      rect: { left: 20, top: 500, width: 100, height: 24 },
+    }),
+  ];
+  const contentEnv = createContentEnv(elements, { innerHeight: 1000 });
+  const sentMessages = [];
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "上限テスト"',
+    '    url_pattern: "/cap"',
+    "    fontSize: 300",
+    "    rulesets:",
+    '      - name: "超大型バッジ"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => contentEnv.dispatchMessage(message),
+    {
+      tabUrl: "https://example.com/cap",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "APPLY_ANNOTATIONS が1回送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 300, "設定値 300 がそのまま送信されるべき");
+  assertEqual(
+    sidepanelEnv.storageData.annotationsYaml,
+    yamlText,
+    "256超の fontSize でも YAML がそのまま保存されるべき"
+  );
+
+  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
+  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+  assertEqual(badges.length, 1, "バッジが描画されるべき");
+  assertEqual(badges[0].style.fontSize, "256px", "実効フォントサイズは 256px へクランプされるべき");
+  assertEqual(badges[0].style.height, "419px", "高さは実効 256px から算出されるべき");
+  assertEqual(badges[0].style.minWidth, "419px", "最小幅は実効 256px から算出されるべき");
+  assertEqual(badges[0].style.padding, "0 116px", "左右余白は実効 256px から算出されるべき");
+
+  assertEqual(
+    sidepanelEnv.elements["warning-message"].textContent.includes("256px"),
+    true,
+    "サイドパネルの警告領域に実効 256px クランプ警告が表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "エラー領域は空であるべき"
+  );
+});
+
+test("sidepanel: displays content fontSize cap warning without treating it as error", () => {
+  const sentMessages = [];
+  const capWarning = "'fontSize' (300) が実効上限 (256px) を超えているため、実効 256px で描画しました。";
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "巨大フォントページ"',
+    '    url_pattern: "/large-font"',
+    "    rulesets:",
+    '      - name: "クランプ確認"',
+    "        fontSize: 300",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "ルール警告併用"',
+    "        fontSize: 300",
+    "        rules:",
+    '          - selector: "a"',
+    '            color: "not-a-color"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => {
+      if (message.type === "APPLY_ANNOTATIONS") {
+        return { ok: true, count: 1, warnings: [capWarning] };
+      }
+      return { ok: true };
+    },
+    {
+      tabUrl: "https://example.com/large-font",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "APPLY_ANNOTATIONS が1回送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 300, "256超の入力値 300 がそのまま送信されるべき");
+  assertEqual(
+    sidepanelEnv.storageData.annotationsYaml,
+    yamlText,
+    "256超の fontSize を含む YAML がブロックされず保存されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["warning-message"].textContent,
+    capWarning,
+    "content の 256px クランプ警告が warning 領域に表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["status-message"].textContent,
+    "クランプ確認 を適用しました（1 件の要素にオーバーレイを描画）。",
+    "警告があっても適用成功ステータスが表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "クランプ警告はエラー領域へ表示されないべき"
+  );
+
+  // ruleset.warnings と content response.warnings が重複なく1回だけ結合されること
+  sidepanelEnv.elements["ruleset-select"].value = "ルール警告併用";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  const warningLines = sidepanelEnv.elements["warning-message"].textContent.split("\n");
+  assertEqual(warningLines.length, 2, "ruleset.warnings と content warning が1回ずつ結合されるべき");
+  assertEqual(
+    warningLines[0].includes("不正な色"),
+    true,
+    "1件目は ruleset 側の色警告であるべき"
+  );
+  assertEqual(warningLines[1], capWarning, "2件目は content 側のクランプ警告であるべき");
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "警告併用時もエラー領域は空であるべき"
   );
 });
 

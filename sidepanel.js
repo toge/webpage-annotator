@@ -2076,6 +2076,7 @@
       startNumber: ruleset.startNumber,
       numberingMode: ruleset.numberingMode,
       rounded: ruleset.rounded,
+      fontSize: ruleset.fontSize,
     };
     if (typeof documentToken === "string" && documentToken) {
       message.expectedDocumentToken = documentToken;
@@ -2090,7 +2091,8 @@
       return;
     }
 
-    const allWarnings = [...ruleset.warnings, ...(response.warnings || [])];
+    const responseWarnings = Array.isArray(response.warnings) ? response.warnings : [];
+    const allWarnings = [...ruleset.warnings, ...responseWarnings];
     showStatus(`${ruleset.name} を適用しました（${response.count} 件の要素にオーバーレイを描画）。`);
     showWarning(allWarnings.length > 0 ? allWarnings.join("\n") : "");
   };
