@@ -1251,7 +1251,7 @@ test("config: normalizeUrlKey はハッシュのみ除去しクエリは保持�
   assertEqual(config.normalizeUrlKey(undefined), null, "undefined は null を返すべき");
 });
 
-test("config: findMatchingPage は正規表現の部分一致で評価し複数一致時は先頭ページを優先する", () => {
+test("config: findMatchingPage は正規表現の完全一致で評価し複数一致時は先頭ページを優先する", () => {
   const { config } = createConfigEnv(jsyaml);
   const parsed = config.parseAndValidateConfig(
     [
@@ -1266,7 +1266,7 @@ test("config: findMatchingPage は正規表現の部分一致で評価し複数�
       '          - selector: "h1"',
       '  - name: "area共通"',
       '    url_pattern_type: "regex"',
-      '    url_pattern: "http://.*/area"',
+      '    url_pattern: "http://.*/area.*"',
       "    rulesets:",
       '      - name: "共通"',
       "        rules:",
@@ -1281,7 +1281,7 @@ test("config: findMatchingPage は正規表現の部分一致で評価し複数�
   assertEqual(detailMatch && detailMatch.name, "area詳細", "複数マッチ時は先頭ページを優先するべき");
 
   const commonMatch = config.findMatchingPage(parsed.pages, "http://localhost:8080/area/list");
-  assertEqual(commonMatch && commonMatch.name, "area共通", "部分一致で2番目のページにマッチするべき");
+  assertEqual(commonMatch && commonMatch.name, "area共通", "完全一致で2番目のページにマッチするべき");
 
   assertEqual(
     config.findMatchingPage(parsed.pages, "https://other.example.com/home"),
@@ -1567,9 +1567,14 @@ test("config: legacy migration emits explicit regex URL pattern type", () => {
   assertEqual(parsed.pages[0].urlPatternType, "regex", "パース後も URL固有ページは regex であるべき");
   assertEqual(parsed.pages[1].urlPatternType, "regex", "パース後も共通ページは regex であるべき");
   assertEqual(
-    config.findMatchingPage(parsed.pages, "https://example.com/area?x=1")?.name,
+    config.findMatchingPage(parsed.pages, "https://example.com/area#section")?.name,
     "移行: https://example.com/area",
-    "移行された URL固有ページがクエリ付きURLに一致するべき"
+    "移行された URL固有ページがハッシュ除外URLに完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area?x=1")?.name,
+    "移行された共通設定",
+    "異なるクエリ付きURLはURL固有ページに一致せず共通ページへフォールバックするべき"
   );
   assertEqual(
     config.findMatchingPage(parsed.pages, "http://localhost:8080/other")?.name,
@@ -1644,9 +1649,14 @@ test("config: omitted url_pattern '.*' behaves as wildcard literal dot and only 
   );
   assertEqual(omittedParsed.pages[0].urlPatternType, "wildcard", "type 省略の '.*' は wildcard として解釈されるべき");
   assertEqual(
-    config.findMatchingPage(omittedParsed.pages, "https://example.com/area")?.name,
+    config.findMatchingPage(omittedParsed.pages, ".example.com/area")?.name,
     "省略ドットアスタリスク",
-    "リテラル '.' を含む URL には一致するべき"
+    "先頭リテラル '.' で始まる文字列には一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(omittedParsed.pages, "https://example.com/area"),
+    null,
+    "通常 URL は先頭が '.' ではないため完全一致しないべき"
   );
   assertEqual(
     config.findMatchingPage(omittedParsed.pages, "http://localhost:8080/area"),
@@ -1998,7 +2008,7 @@ const MULTI_PAGE_YAML = [
   'version: "1.0"',
   "pages:",
   '  - name: "area定義一覧ページ"',
-  '    url_pattern: "http://*/area"',
+  '    url_pattern: "http://*/area*"',
   "    startNumber: 5",
   '    numberingMode: "perRule"',
   "    rounded: true",
@@ -2594,13 +2604,20 @@ test("config: migrateLegacyConfigs が旧 yamlConfig と yamlConfig:* を新形�
   const parsed = config.parseAndValidateConfig(migrated.yamlText);
   assertEqual(parsed.pages.length, 2, "新形式に2ページが生成されるべき");
 
-  const matchedSpecific = config.findMatchingPage(parsed.pages, "https://example.com/area?page=2#top");
+  const matchedSpecific = config.findMatchingPage(parsed.pages, "https://example.com/area#top");
   assertEqual(
     matchedSpecific && matchedSpecific.name,
     "移行: https://example.com/area",
-    "URL固有ページがクエリ・ハッシュ付きURLにも先頭優先で一致するべき"
+    "URL固有ページがハッシュ付きURLにも先頭優先で一致するべき"
   );
   assertEqual(matchedSpecific.rulesets[0].rules[0].text, "固定", "text が引き継がれるべき");
+
+  const matchedQueryFallback = config.findMatchingPage(parsed.pages, "https://example.com/area?page=2#top");
+  assertEqual(
+    matchedQueryFallback && matchedQueryFallback.name,
+    "移行された共通設定",
+    "別クエリ付きURLはURL固有ページに一致せず末尾の共通設定ページに一致するべき"
+  );
 
   const matchedCommon = config.findMatchingPage(parsed.pages, "https://other.example.com/");
   assertEqual(
@@ -9212,7 +9229,7 @@ test("integration: ルール別の text 指定と suffix が page / ruleset 継�
     'version: "1.0"',
     "pages:",
     '  - name: "フォーム"',
-    '    url_pattern: "/form"',
+    '    url_pattern: "https://example.com/form"',
     "    startNumber: 1",
     '    numberingMode: "global"',
     "    rulesets:",
@@ -9266,7 +9283,7 @@ test("integration: sidepanel sends inherited and overridden fontSize", () => {
     'version: "1.0"',
     "pages:",
     '  - name: "文字サイズページ"',
-    '    url_pattern: "/font"',
+    '    url_pattern: "https://example.com/font"',
     "    fontSize: 16",
     "    rulesets:",
     '      - name: "継承ルールセット"',
@@ -9332,7 +9349,7 @@ test("integration: fontSize > 256 saves YAML, clamps badge to 256px, and shows c
     'version: "1.0"',
     "pages:",
     '  - name: "上限テスト"',
-    '    url_pattern: "/cap"',
+    '    url_pattern: "https://example.com/cap"',
     "    fontSize: 300",
     "    rulesets:",
     '      - name: "超大型バッジ"',
@@ -9389,7 +9406,7 @@ test("sidepanel: displays content fontSize cap warning without treating it as er
     'version: "1.0"',
     "pages:",
     '  - name: "巨大フォントページ"',
-    '    url_pattern: "/large-font"',
+    '    url_pattern: "https://example.com/large-font"',
     "    rulesets:",
     '      - name: "クランプ確認"',
     "        fontSize: 300",

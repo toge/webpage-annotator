@@ -113,10 +113,11 @@
 
   const compileUrlPattern = (urlPattern, urlPatternType, pageLabel) => {
     if (urlPatternType === URL_PATTERN_TYPE_WILDCARD) {
-      return new RegExp(wildcardToRegExpSource(urlPattern));
+      return new RegExp(`^(?:${wildcardToRegExpSource(urlPattern)})$`);
     }
     try {
-      return new RegExp(urlPattern);
+      new RegExp(urlPattern);
+      return new RegExp(`^(?:${urlPattern})$`);
     } catch (regexError) {
       throw new Error(`${pageLabel}: 'url_pattern' の正規表現が不正です (${regexError.message})。`);
     }
@@ -418,11 +419,15 @@
   };
 
   const findMatchingPage = (pages, url) => {
-    if (!Array.isArray(pages) || typeof url !== "string" || !url) {
+    if (!Array.isArray(pages)) {
+      return null;
+    }
+    const targetUrl = normalizeUrlKey(url);
+    if (!targetUrl) {
       return null;
     }
     for (const page of pages) {
-      if (page && page.urlRegex instanceof RegExp && page.urlRegex.test(url)) {
+      if (page && page.urlRegex instanceof RegExp && page.urlRegex.test(targetUrl)) {
         return page;
       }
     }
@@ -595,7 +600,8 @@
         const pageName = makeUniquePageName(
           entry.url ? `移行: ${entry.url}` : "移行された共通設定"
         );
-        const urlPattern = entry.url ? `^${escapeRegExp(entry.url)}(?:[?#].*)?$` : ".*";
+        const normalizedEntryUrl = entry.url ? normalizeUrlKey(entry.url) || entry.url : null;
+        const urlPattern = normalizedEntryUrl ? escapeRegExp(normalizedEntryUrl) : ".*";
 
         pages.push({
           name: pageName,
