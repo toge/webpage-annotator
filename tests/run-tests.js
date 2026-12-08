@@ -1289,6 +1289,222 @@ test("config: findMatchingPage は正規表現の部分一致で評価し複数�
   assertEqual(config.findMatchingPage(parsed.pages, ""), null, "空URL時は null を返すべき");
 });
 
+test("config: url_pattern_type defaults to wildcard when omitted or null and supports explicit wildcard and regex", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(config.URL_PATTERN_TYPE_WILDCARD, "wildcard", "URL_PATTERN_TYPE_WILDCARD は 'wildcard' であるべき");
+  assertEqual(config.URL_PATTERN_TYPE_REGEX, "regex", "URL_PATTERN_TYPE_REGEX は 'regex' であるべき");
+  assertEqual(config.DEFAULT_URL_PATTERN_TYPE, "wildcard", "DEFAULT_URL_PATTERN_TYPE は 'wildcard' であるべき");
+
+  const defaultParsed = config.parseAndValidateConfig(config.DEFAULT_YAML);
+  assertEqual(defaultParsed.pages[0].urlPatternType, "wildcard", "DEFAULT_YAML の url_pattern_type は wildcard であるべき");
+  assertEqual(defaultParsed.pages[0].urlPattern, "*", "DEFAULT_YAML の url_pattern は '*' であるべき");
+  assertEqual(
+    config.findMatchingPage(defaultParsed.pages, "http://localhost:8080/area") !== null,
+    true,
+    "DEFAULT_YAML の wildcard '*' はドットを含まない URL にも一致するべき"
+  );
+
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "省略ページ"',
+    '    url_pattern: "https://example.com/omitted/*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "nullページ"',
+    '    url_pattern_type: null',
+    '    url_pattern: "https://example.com/null/*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "明示wildcardページ"',
+    '    url_pattern_type: "wildcard"',
+    '    url_pattern: "https://example.com/wild/*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "明示regexページ"',
+    '    url_pattern_type: "regex"',
+    '    url_pattern: "https://example\\\\.com/(area|zone)/[0-9]+"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+
+  const parsed = config.parseAndValidateConfig(yamlText);
+  assertEqual(parsed.pages[0].urlPatternType, "wildcard", "未指定時は wildcard であるべき");
+  assertEqual(parsed.pages[1].urlPatternType, "wildcard", "null 指定時は wildcard であるべき");
+  assertEqual(parsed.pages[2].urlPatternType, "wildcard", "明示 wildcard が解決されるべき");
+  assertEqual(parsed.pages[3].urlPatternType, "regex", "明示 regex が解決されるべき");
+
+  const invalidTypes = [
+    ['"glob"', "未許容文字列"],
+    ['""', "空文字"],
+    ['"Wildcard"', "大文字違い"],
+    ['"REGEX"', "大文字REGEX"],
+    ["123", "数値"],
+    ["true", "真偽値"],
+    ["[]", "配列"],
+    ["{}", "オブジェクト"],
+  ];
+  for (const [literal, desc] of invalidTypes) {
+    assertThrows(
+      () =>
+        config.parseAndValidateConfig(
+          makeSinglePageYaml({ pageLines: [`    url_pattern_type: ${literal}`] })
+        ),
+      'ページ "テストページ": \'url_pattern_type\' は "wildcard" または "regex" で指定してください。',
+      `不正な url_pattern_type (${desc}: ${literal}) はページ名付きエラーであるべき`
+    );
+  }
+});
+
+test("config: wildcard mode expands only asterisk, escapes regex metacharacters, and is case-sensitive", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "ユーザー編集"',
+      '    url_pattern: "https://example.com/users/*/edit?tab=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "メタ文字リテラル"',
+      '    url_pattern_type: "wildcard"',
+      '    url_pattern: "https://example.com/a+b(c)[d]{1}|^$\\\\?x=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "未閉じ角括弧リテラル"',
+      '    url_pattern: "https://example.com/[unclosed"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  // * は 0文字以上・/ を含む任意文字列に一致
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users//edit?tab=1")?.name,
+    "ユーザー編集",
+    "* は 0 文字に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/123/edit?tab=1")?.name,
+    "ユーザー編集",
+    "* は通常セグメントに一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/org/123/edit?tab=1")?.name,
+    "ユーザー編集",
+    "* は / を含む複数セグメントに一致するべき"
+  );
+
+  // . や ? が正規表現メタ文字として解釈されないこと
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://exampleXcom/users/123/edit?tab=1"),
+    null,
+    ". はリテラル一致し任意文字にはマッチしないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/123/edittab=1"),
+    null,
+    "? はリテラル一致し直前文字の省略扱いにならないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/123/editXtab=1"),
+    null,
+    "? は任意1文字のワイルドカードとして扱われないべき"
+  );
+
+  // 大文字・小文字を区別すること
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/Users/123/edit?tab=1"),
+    null,
+    "wildcard モードは大文字・小文字を区別するべき"
+  );
+
+  // 全メタ文字（. ? + ^ $ ( ) [ ] { } | \）がリテラル一致すること
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/a+b(c)[d]{1}|^$\\?x=1")?.name,
+    "メタ文字リテラル",
+    "すべての正規表現メタ文字がリテラル文字として一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/aaabcd"),
+    null,
+    "メタ文字が正規表現構文として誤マッチしないべき"
+  );
+
+  // 未閉じの [ も wildcard モードではリテラルとして有効
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/[unclosed")?.name,
+    "未閉じ角括弧リテラル",
+    "wildcard モードでは [unclosed がエラーにならずリテラル一致するべき"
+  );
+});
+
+test("config: regex mode compiles url_pattern as JavaScript RegExp and rejects invalid syntax", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "正規表現ページ"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "https://example\\\\.com/(area|zone)/[0-9]+"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area/42")?.name,
+    "正規表現ページ",
+    "regex モードで area/42 に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/zone/999")?.name,
+    "正規表現ページ",
+    "regex モードで zone/999 に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area/abc"),
+    null,
+    "regex モードで [0-9]+ に一致しない URL は null であるべき"
+  );
+
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        [
+          'version: "1.0"',
+          "pages:",
+          '  - name: "不正正規表現"',
+          '    url_pattern_type: "regex"',
+          '    url_pattern: "[unclosed"',
+          "    rulesets:",
+          '      - name: "rs"',
+          "        rules:",
+          '          - selector: "a"',
+        ].join("\n")
+      ),
+    'ページ "不正正規表現": \'url_pattern\' の正規表現が不正です',
+    "regex モードで不正構文の url_pattern はページ名付きエラーであるべき"
+  );
+});
+
 test("config: resolveSelectedRuleset は保存名一致を優先し未記録・削除時は先頭へフォールバックする", () => {
   const { config } = createConfigEnv(jsyaml);
   const parsed = config.parseAndValidateConfig(
