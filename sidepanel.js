@@ -46,7 +46,9 @@
   const currentPageNameEl = document.getElementById("current-page-name");
   const currentRulesetNameEl = document.getElementById("current-ruleset-name");
   const rulesetSelect = document.getElementById("ruleset-select");
-  const yamlInput = document.getElementById("yaml-input");
+  const editorLabelEl = document.getElementById("yaml-editor-label");
+  const editorContainer =
+    document.getElementById("yaml-editor") || document.getElementById("yaml-input");
   const applyBtn = document.getElementById("apply-btn");
   const clearBtn = document.getElementById("clear-btn");
   const statusBox = document.getElementById("status-message");
@@ -73,6 +75,9 @@
   const overwriteYamlBtn = document.getElementById("overwrite-yaml-btn");
 
   let storageState = STORAGE_STATE_LOADING;
+  let editorLoadFailed = false;
+  let editorLoadErrorMessage = "";
+  let isEditorReadOnly = true;
   let isMigrationPending = false;
   let legacyMigrationHandled = false;
   let legacyUnmigratedKeys = [];
@@ -344,14 +349,102 @@
     }
   };
 
+  const applyContainerReadOnlyFallback = (container, readOnly) => {
+    if (!container) {
+      return;
+    }
+    const flag = Boolean(readOnly);
+    if ("disabled" in container) {
+      container.disabled = flag;
+    }
+    if (typeof container.setAttribute === "function") {
+      container.setAttribute("aria-readonly", flag ? "true" : "false");
+      container.setAttribute("data-readonly", flag ? "true" : "false");
+    }
+    if (container.dataset) {
+      container.dataset.readonly = flag ? "true" : "false";
+    }
+    if (container.classList && typeof container.classList.toggle === "function") {
+      container.classList.toggle("is-readonly", flag);
+    } else if (typeof container.className === "string") {
+      const classes = container.className.split(/\s+/).filter(Boolean);
+      const hasClass = classes.includes("is-readonly");
+      if (flag && !hasClass) {
+        classes.push("is-readonly");
+      } else if (!flag && hasClass) {
+        classes.splice(classes.indexOf("is-readonly"), 1);
+      }
+      container.className = classes.join(" ");
+    }
+  };
+
+  const createReadOnlyFallbackAdapter = (container) => {
+    applyContainerReadOnlyFallback(container, true);
+    return {
+      getValue: () => "",
+      setValue: () => {},
+      setReadOnly: () => {
+        applyContainerReadOnlyFallback(container, true);
+      },
+      subscribe: () => () => {},
+      focus: () => {},
+      destroy: () => {},
+    };
+  };
+
+  let handleApplyRef = null;
+  let editor = null;
+  const editorApi = window.__webpageAnnotatorEditor;
+  if (
+    !editorContainer ||
+    !editorApi ||
+    typeof editorApi.createYamlEditorAdapter !== "function"
+  ) {
+    editorLoadFailed = true;
+    editorLoadErrorMessage =
+      "YAMLエディタモジュールの読み込みに失敗しました。拡張機能を再読み込みしてください。";
+    editor = createReadOnlyFallbackAdapter(editorContainer);
+  } else {
+    try {
+      editor = editorApi.createYamlEditorAdapter({
+        container: editorContainer,
+        initialValue: "",
+        readOnly: true,
+        onApplyShortcut: () => {
+          if (isBusy || !isEditingAllowed()) {
+            return;
+          }
+          if (typeof handleApplyRef === "function") {
+            handleApplyRef();
+          }
+        },
+      });
+    } catch (error) {
+      console.error("[Webpage Annotator] Failed to initialize YAML editor:", error);
+      editorLoadFailed = true;
+      const detail = error && error.message ? error.message : String(error);
+      editorLoadErrorMessage = `YAMLエディタの初期化に失敗しました。拡張機能を再読み込みしてください。\n詳細: ${detail}`;
+      editor = createReadOnlyFallbackAdapter(editorContainer);
+    }
+  }
+
+  const getEditorValue = () => {
+    const value = editor.getValue();
+    return typeof value === "string" ? value : "";
+  };
+
+  const setEditorValueExternal = (value) => {
+    editor.setValue(value, { emit: false });
+  };
+
   const isEditingAllowed = () =>
-    storageState === STORAGE_STATE_READY && !isMigrationPending;
+    !editorLoadFailed && storageState === STORAGE_STATE_READY && !isMigrationPending;
 
   const isCurrentYamlValidForOverwrite = () => {
-    if (isMigrationPending) {
+    if (editorLoadFailed || isMigrationPending) {
       return false;
     }
-    const value = yamlInput.value;
+    const value = getEditorValue();
     if (typeof value !== "string" || !value.trim()) {
       return false;
     }
@@ -363,23 +456,24 @@
 
   const syncControlStates = () => {
     const editable = isEditingAllowed();
-    yamlInput.disabled = !editable;
+    isEditorReadOnly = !editable || isBusy;
+    editor.setReadOnly(isEditorReadOnly);
     applyBtn.disabled = !editable || isBusy;
     clearBtn.disabled = !editable || isBusy;
     rulesetSelect.disabled =
       !editable || isBusy || !currentMatchedPage || Boolean(currentYamlError) || !currentSelectedRuleset;
 
-    setButtonDisabled(retryLoadBtn, isBusy);
-    setButtonDisabled(resetDefaultBtn, isBusy);
-    setButtonDisabled(confirmResetBtn, isBusy);
-    setButtonDisabled(cancelResetBtn, isBusy);
-    setButtonDisabled(migrateLegacyBtn, isBusy || hasExternalYamlConflict);
-    setButtonDisabled(exportLegacyBtn, isBusy);
-    setButtonDisabled(dismissLegacyBtn, isBusy);
-    setButtonDisabled(reloadLatestBtn, isBusy);
+    setButtonDisabled(retryLoadBtn, editorLoadFailed || isBusy);
+    setButtonDisabled(resetDefaultBtn, editorLoadFailed || isBusy);
+    setButtonDisabled(confirmResetBtn, editorLoadFailed || isBusy);
+    setButtonDisabled(cancelResetBtn, editorLoadFailed || isBusy);
+    setButtonDisabled(migrateLegacyBtn, editorLoadFailed || isBusy || hasExternalYamlConflict);
+    setButtonDisabled(exportLegacyBtn, editorLoadFailed || isBusy);
+    setButtonDisabled(dismissLegacyBtn, editorLoadFailed || isBusy);
+    setButtonDisabled(reloadLatestBtn, editorLoadFailed || isBusy);
     setButtonDisabled(
       overwriteYamlBtn,
-      isBusy || !hasExternalYamlConflict || !isCurrentYamlValidForOverwrite()
+      editorLoadFailed || isBusy || !hasExternalYamlConflict || !isCurrentYamlValidForOverwrite()
     );
   };
 
@@ -817,7 +911,7 @@
       selectedRulesetsMap = sanitizeSelectedRulesets(remoteState.selectedRulesets);
     }
     if (!isMigrationPending) {
-      syncConfigFromText(yamlInput.value, { showParseError: false });
+      syncConfigFromText(getEditorValue(), { showParseError: false });
     } else {
       updateSelectionUi();
     }
@@ -956,13 +1050,14 @@
   ) => {
     const latestYaml =
       typeof latestState.annotationsYaml === "string" ? latestState.annotationsYaml : DEFAULT_YAML;
+    const currentEditorValue = getEditorValue();
     const hasLocalUnsavedEdit =
       !isMigrationPending &&
       (hasExternalYamlConflict ||
         pendingYamlSave !== null ||
-        (yamlInput.value !== submittedYaml && yamlInput.value !== latestYaml));
+        (currentEditorValue !== submittedYaml && currentEditorValue !== latestYaml));
 
-    if (hasLocalUnsavedEdit && yamlInput.value !== latestYaml) {
+    if (hasLocalUnsavedEdit && currentEditorValue !== latestYaml) {
       enterConflictState(latestState);
       throw createStorageError(getConflictInterruptMessage(actionLabel), "REVISION_CONFLICT", {
         latestState,
@@ -1214,7 +1309,7 @@
                   : DEFAULT_YAML;
               const hasLocalEdit =
                 !isMigrationPending &&
-                (pendingYamlSave !== null || yamlInput.value !== latestYaml);
+                (pendingYamlSave !== null || getEditorValue() !== latestYaml);
               if (hasLocalEdit) {
                 enterConflictState(latestState);
                 throw createStorageError(
@@ -1875,7 +1970,7 @@
 
     if (needsMigrationConfirm) {
       lastSyncedYaml = "";
-      yamlInput.value = "";
+      setEditorValueExternal("");
       currentConfig = null;
       currentYamlError = null;
       updateSelectionUi();
@@ -1884,7 +1979,7 @@
 
     const yamlText = hasStoredYaml ? state.annotationsYaml : DEFAULT_YAML;
     lastSyncedYaml = yamlText;
-    yamlInput.value = yamlText;
+    setEditorValueExternal(yamlText);
     syncConfigFromText(yamlText, { showParseError: true });
   };
 
@@ -1955,7 +2050,7 @@
       storageState = STORAGE_STATE_ERROR;
       currentConfig = null;
       currentYamlError = null;
-      yamlInput.value = "";
+      setEditorValueExternal("");
       updateStorageRecoveryBanner(detail);
       updateSelectionUi();
       showError(
@@ -2119,7 +2214,7 @@
     }
 
     clearError();
-    const yamlText = yamlInput.value;
+    const yamlText = getEditorValue();
     const parsedConfig = syncConfigFromText(yamlText, { showParseError: true });
     if (!parsedConfig) {
       cancelPendingYamlTimer();
@@ -2155,7 +2250,7 @@
         isMigrationPending ||
         knownStorageGeneration !== savedGeneration ||
         knownYamlRevision !== savedRevision ||
-        yamlInput.value !== yamlText;
+        getEditorValue() !== yamlText;
 
       if (isYamlContextStale()) {
         showError(
@@ -2338,7 +2433,7 @@
     }
 
     clearError();
-    const yamlText = yamlInput.value;
+    const yamlText = getEditorValue();
     const parsedConfig = syncConfigFromText(yamlText, { showParseError: true });
     if (!parsedConfig) {
       cancelPendingYamlTimer();
@@ -2381,7 +2476,7 @@
         isMigrationPending ||
         knownStorageGeneration !== expectedGeneration ||
         knownYamlRevision !== expectedRevision ||
-        yamlInput.value !== yamlText;
+        getEditorValue() !== yamlText;
 
       if (isYamlContextStale()) {
         updateSelectionUi();
@@ -2774,7 +2869,7 @@
           storageState = STORAGE_STATE_ERROR;
           currentConfig = null;
           currentYamlError = null;
-          yamlInput.value = "";
+          setEditorValueExternal("");
           const detail =
             fetchError && fetchError.userMessage
               ? fetchError.userMessage
@@ -2882,7 +2977,7 @@
       }
       const migrated = migrateLegacyConfigs(
         targetEntries,
-        isPartialRetry ? { existingYaml: yamlInput.value } : undefined
+        isPartialRetry ? { existingYaml: getEditorValue() } : undefined
       );
       const failedKeys = Array.isArray(migrated.failedEntries)
         ? migrated.failedEntries
@@ -2895,7 +2990,7 @@
         markLegacyHandled: !hasRemainingFailures,
         legacyUnmigratedKeys: failedKeys,
       });
-      yamlInput.value = migrated.yamlText;
+      setEditorValueExternal(migrated.yamlText);
       syncConfigFromText(migrated.yamlText, { showParseError: true });
       if (hasRemainingFailures) {
         showStatus(
@@ -3062,7 +3157,7 @@
     clearError();
     try {
       cancelPendingYamlTimer();
-      const yamlText = yamlInput.value;
+      const yamlText = getEditorValue();
       const parsedConfig = syncConfigFromText(yamlText, { showParseError: true });
       if (!parsedConfig) {
         updateConflictBanner();
@@ -3241,7 +3336,7 @@
           if (!hasNewerExternalChange && !isStaleGeneration && !isOlderRevisionInSameGen) {
             knownStorageGeneration = incomingGeneration;
             knownYamlRevision = incomingRevision;
-            if (incomingYaml === yamlInput.value) {
+            if (incomingYaml === getEditorValue()) {
               lastSyncedYaml = incomingYaml;
             }
           }
@@ -3280,7 +3375,7 @@
             knownStorageGeneration = incomingGeneration;
             knownYamlRevision = incomingRevision;
             lastSyncedYaml = incomingYaml;
-            yamlInput.value = incomingYaml;
+            setEditorValueExternal(incomingYaml);
             hasExternalYamlConflict = false;
             latestRemoteState = null;
             updateConflictBanner();
@@ -3289,12 +3384,13 @@
             return;
           }
 
-          const hasLocalEdits = yamlInput.value !== lastSyncedYaml || pendingYamlSave !== null;
+          const currentEditorValue = getEditorValue();
+          const hasLocalEdits = currentEditorValue !== lastSyncedYaml || pendingYamlSave !== null;
           if (!hasLocalEdits) {
             knownStorageGeneration = incomingGeneration;
             knownYamlRevision = incomingRevision;
             lastSyncedYaml = incomingYaml;
-            yamlInput.value = incomingYaml;
+            setEditorValueExternal(incomingYaml);
             hasExternalYamlConflict = false;
             latestRemoteState = null;
             updateConflictBanner();
@@ -3303,7 +3399,7 @@
             return;
           }
 
-          if (incomingYaml === yamlInput.value && !isGenerationChanged) {
+          if (incomingYaml === currentEditorValue && !isGenerationChanged) {
             knownStorageGeneration = incomingGeneration;
             knownYamlRevision = incomingRevision;
             lastSyncedYaml = incomingYaml;
@@ -3322,10 +3418,10 @@
             return;
           }
         }
-      } else if (wasMigrationPending && !isMigrationPending && !yamlInput.value) {
+      } else if (wasMigrationPending && !isMigrationPending && !getEditorValue()) {
         // 防御的フォールバック: 万が一 legacyMigrationHandled のみ届いた場合でも空のまま編集可能にしない
         lastSyncedYaml = DEFAULT_YAML;
-        yamlInput.value = DEFAULT_YAML;
+        setEditorValueExternal(DEFAULT_YAML);
         syncConfigFromText(DEFAULT_YAML, { showParseError: true });
         return;
       }
@@ -3338,19 +3434,19 @@
     }
   };
 
-  yamlInput.addEventListener("input", () => {
-    scheduleSaveAndSync(yamlInput.value);
+  handleApplyRef = handleApply;
+
+  editor.subscribe((value) => {
+    scheduleSaveAndSync(value);
   });
 
-  yamlInput.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-      event.preventDefault();
-      if (isBusy || !isEditingAllowed()) {
-        return;
+  if (editorLabelEl) {
+    editorLabelEl.addEventListener("click", () => {
+      if (isEditingAllowed() && !isBusy) {
+        editor.focus();
       }
-      handleApply();
-    }
-  });
+    });
+  }
 
   rulesetSelect.addEventListener("change", handleRulesetChange);
   applyBtn.addEventListener("click", handleApply);
@@ -3488,8 +3584,11 @@
       resolveSelectedRuleset,
       executeLocalStorageFallback,
       getLastExportedLegacyJson: () => lastExportedLegacyJson,
+      getEditorAdapter: () => editor,
       getStateSnapshot: () => ({
         storageState,
+        editorLoadFailed,
+        isEditorReadOnly,
         isMigrationPending,
         legacyMigrationHandled,
         legacyUnmigratedKeys: [...legacyUnmigratedKeys],
@@ -3503,5 +3602,10 @@
     };
   }
 
-  restoreInitialState();
+  if (editorLoadFailed) {
+    syncControlStates();
+    showError(editorLoadErrorMessage, "editor");
+  } else {
+    restoreInitialState();
+  }
 })();
