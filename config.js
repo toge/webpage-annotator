@@ -16,12 +16,16 @@
   const VALID_NUMBERING_MODES = new Set([NUMBERING_MODE_GLOBAL, NUMBERING_MODE_PER_RULE]);
   const DEFAULT_ROUNDED = false;
   const DEFAULT_FONT_SIZE = 11;
+  const URL_PATTERN_TYPE_WILDCARD = "wildcard";
+  const URL_PATTERN_TYPE_REGEX = "regex";
+  const DEFAULT_URL_PATTERN_TYPE = URL_PATTERN_TYPE_WILDCARD;
+  const VALID_URL_PATTERN_TYPES = new Set([URL_PATTERN_TYPE_WILDCARD, URL_PATTERN_TYPE_REGEX]);
 
   const DEFAULT_YAML = [
     'version: "1.0"',
     "pages:",
     '  - name: "サンプルページ"',
-    '    url_pattern: ".*"',
+    '    url_pattern: "*"',
     "    startNumber: 1",
     '    numberingMode: "global"',
     "    rounded: false",
@@ -71,7 +75,52 @@
     }
   };
 
+  const isCatchAllPattern = (pattern, patternType = DEFAULT_URL_PATTERN_TYPE) => {
+    if (typeof pattern !== "string") {
+      return false;
+    }
+    const trimmed = pattern.trim();
+    const resolvedType =
+      patternType === undefined || patternType === null ? DEFAULT_URL_PATTERN_TYPE : patternType;
+    if (resolvedType === URL_PATTERN_TYPE_WILDCARD) {
+      return /^\*+$/.test(trimmed);
+    }
+    if (resolvedType === URL_PATTERN_TYPE_REGEX) {
+      return trimmed === ".*" || trimmed === "^.*$" || trimmed === "^.*";
+    }
+    return false;
+  };
+
   const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  const wildcardToRegExpSource = (pattern) =>
+    String(pattern)
+      .split("*")
+      .map((segment) => escapeRegExp(segment))
+      .join(".*");
+
+  const resolveUrlPatternType = (rawValue, label) => {
+    if (rawValue === undefined || rawValue === null) {
+      return DEFAULT_URL_PATTERN_TYPE;
+    }
+    if (typeof rawValue !== "string" || !VALID_URL_PATTERN_TYPES.has(rawValue)) {
+      throw new Error(
+        `${label}: 'url_pattern_type' は "${URL_PATTERN_TYPE_WILDCARD}" または "${URL_PATTERN_TYPE_REGEX}" で指定してください。`
+      );
+    }
+    return rawValue;
+  };
+
+  const compileUrlPattern = (urlPattern, urlPatternType, pageLabel) => {
+    if (urlPatternType === URL_PATTERN_TYPE_WILDCARD) {
+      return new RegExp(wildcardToRegExpSource(urlPattern));
+    }
+    try {
+      return new RegExp(urlPattern);
+    } catch (regexError) {
+      throw new Error(`${pageLabel}: 'url_pattern' の正規表現が不正です (${regexError.message})。`);
+    }
+  };
 
   const isValidCssColor = (color) => {
     if (typeof CSS !== "undefined" && typeof CSS.supports === "function") {
@@ -283,12 +332,8 @@
         throw new Error(`${pageLabel}: 'url_pattern' は空でない文字列で指定してください。`);
       }
       const urlPattern = rawPage.url_pattern.trim();
-      let urlRegex;
-      try {
-        urlRegex = new RegExp(urlPattern);
-      } catch (regexError) {
-        throw new Error(`${pageLabel}: 'url_pattern' の正規表現が不正です (${regexError.message})。`);
-      }
+      const urlPatternType = resolveUrlPatternType(rawPage.url_pattern_type, pageLabel);
+      const urlRegex = compileUrlPattern(urlPattern, urlPatternType, pageLabel);
 
       const startNumber = resolveStartNumber(rawPage.startNumber, DEFAULT_START_NUMBER, pageLabel);
       const numberingMode = resolveNumberingMode(
@@ -348,6 +393,7 @@
       return {
         name: pageName,
         urlPattern,
+        urlPatternType,
         urlRegex,
         startNumber,
         numberingMode,
@@ -553,6 +599,7 @@
 
         pages.push({
           name: pageName,
+          url_pattern_type: URL_PATTERN_TYPE_REGEX,
           url_pattern: urlPattern,
           startNumber,
           numberingMode,
@@ -586,21 +633,17 @@
       );
     }
 
-    const isCatchAllPattern = (pattern) => {
-      if (typeof pattern !== "string") {
-        return false;
-      }
-      const trimmed = pattern.trim();
-      return trimmed === ".*" || trimmed === "^.*$" || trimmed === "^.*";
-    };
-
-    const urlSpecificNewPages = pages.filter((page) => !isCatchAllPattern(page.url_pattern));
-    const commonNewPages = pages.filter((page) => isCatchAllPattern(page.url_pattern));
+    const urlSpecificNewPages = pages.filter(
+      (page) => !isCatchAllPattern(page.url_pattern, page.url_pattern_type)
+    );
+    const commonNewPages = pages.filter((page) =>
+      isCatchAllPattern(page.url_pattern, page.url_pattern_type)
+    );
 
     let finalPages = [...urlSpecificNewPages, ...commonNewPages];
     if (existingPages.length > 0) {
       const catchAllIndex = existingPages.findIndex(
-        (page) => isPlainObject(page) && isCatchAllPattern(page.url_pattern)
+        (page) => isPlainObject(page) && isCatchAllPattern(page.url_pattern, page.url_pattern_type)
       );
       if (catchAllIndex >= 0) {
         let targetCatchAllPage = existingPages[catchAllIndex];
@@ -705,6 +748,9 @@
     DEFAULT_NUMBERING_MODE,
     DEFAULT_ROUNDED,
     DEFAULT_FONT_SIZE,
+    URL_PATTERN_TYPE_WILDCARD,
+    URL_PATTERN_TYPE_REGEX,
+    DEFAULT_URL_PATTERN_TYPE,
     DEFAULT_YAML,
     parseAndValidateConfig,
     normalizeUrlKey,
