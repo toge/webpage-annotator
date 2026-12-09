@@ -3,8 +3,11 @@
 (() => {
   if (typeof importScripts === "function") {
     try {
-      if (typeof globalThis === "undefined" || typeof globalThis.jsyaml === "undefined") {
-        importScripts("lib/js-yaml.min.js");
+      if (
+        typeof globalThis === "undefined" ||
+        typeof globalThis.__webpageAnnotatorValidation === "undefined"
+      ) {
+        importScripts("lib/validation.bundle.js");
       }
       if (
         typeof globalThis === "undefined" ||
@@ -193,12 +196,16 @@
 
     const configApi =
       typeof globalThis !== "undefined" ? globalThis.__webpageAnnotatorConfig : null;
-    const jsyamlLib = typeof globalThis !== "undefined" ? globalThis.jsyaml : null;
+    const validationApi =
+      typeof globalThis !== "undefined" ? globalThis.__webpageAnnotatorValidation : null;
     if (
       !configApi ||
-      typeof configApi.parseAndValidateConfig !== "function" ||
-      !jsyamlLib ||
-      typeof jsyamlLib.load !== "function"
+      (typeof configApi.diagnoseConfig !== "function" &&
+        typeof configApi.parseAndValidateConfig !== "function") ||
+      !validationApi ||
+      !validationApi.yaml ||
+      typeof validationApi.validateSchema !== "function" ||
+      typeof validationApi.validateCssSelector !== "function"
     ) {
       return {
         ok: false,
@@ -208,6 +215,21 @@
     }
 
     try {
+      if (typeof configApi.diagnoseConfig === "function") {
+        const diagnosis = configApi.diagnoseConfig(yamlText);
+        if (!diagnosis || !diagnosis.ok) {
+          const firstErr =
+            diagnosis && Array.isArray(diagnosis.errors) && diagnosis.errors[0]
+              ? diagnosis.errors[0].message
+              : "YAMLの検証に失敗しました。";
+          return {
+            ok: false,
+            code: "INVALID_YAML",
+            error: firstErr,
+          };
+        }
+        return { ok: true };
+      }
       configApi.parseAndValidateConfig(yamlText);
       return { ok: true };
     } catch (error) {

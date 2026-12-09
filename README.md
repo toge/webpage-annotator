@@ -4,12 +4,13 @@ YAML 形式で指定した CSS セレクタに一致する DOM 要素へ、枠�
 
 ## 主な機能
 
-- **単一 YAML での複数ページ・複数ルールセット管理**: 全ページ共通の 1 つの YAML 定義（`version` / `pages` / `rulesets` / `rules`）を `chrome.storage.local` に自動保存し、URL パターン（正規表現）ごとに複数の用途別アノテーション（画面構成説明・操作手順説明・操作結果説明など）を管理できます。
+- **単一 YAML での複数ページ・複数ルールセット管理**: 全ページ共通の 1 つの YAML 定義（`version` / `pages` / `rulesets` / `rules`）を `chrome.storage.local` に自動保存し、URL パターン（`wildcard` デフォルト / `regex` 選択可）ごとに複数の用途別アノテーション（画面構成説明・操作手順説明・操作結果説明など）を管理できます。
 - **複数ウィンドウ同期・競合保護**: `background.js` での更新直列化とリビジョン確認、`chrome.storage.onChanged` によるリアルタイム同期により、複数ウィンドウでサイドパネルを開いていても設定やルールセット選択のサイレント上書きを防ぎます。
 - **旧設定からの移行・エクスポート対応**: 旧バージョンの URL 単位キー（`yamlConfig` / `yamlConfig:*`）が保存されている場合、起動時に移行確認バナーを表示し、新形式への自動移行または JSON バックアップのエクスポートを明示的に選択できます。
 - **ストレージ読込失敗時の誤上書き防止**: 保存済み設定の読み込みに失敗した場合は、既定値で上書きしてしまわないよう編集・適用をロックし、「再読み込み」または確認付きの「既定値で初期化」を要求します。
 - **サイドパネルでのルールセット切替**: 現在表示中の URL に一致するページパターン名・選択中ルールセット名を表示し、ドロップダウンからルールセットを切り替えると、既存のアノテーションをクリアして新しいルールセットのアノテーションへ即座に切り替えます。
 - **URL ごとの直前選択ルールセット記録**: URL 単位（ハッシュ `#` 以降を除く）で直前に選択したルールセット名を記録し、次回同じ URL を開いた際に復元します。該当ルールセットが削除されていた場合は、先頭のルールセットへ自動的にフォールバックします。
+- **CodeMirror 6 ベースの YAML コードエディタとリアルタイム診断**: サイドパネルのエディタで YAML シンタックスハイライト（キー・文字列・数値・真偽値・`null`・コメント・リスト記号 `-`）、行番号表示、`Tab` / `Shift+Tab` によるスペース 2 文字単位のインデント／アンインデント（単一行・複数行選択対応）、`Enter` 改行時のオートインデント維持に加え、`schema.json` に基づくリアルタイムバリデーション（波線下線・ガターアイコン・ホバー詳細・エディタ下の行番号付き診断サマリー）を利用できます。
 - **ショートカットキー対応**: エディタ内で `Ctrl+Enter`（macOS は `Cmd+Enter`）を押して描画を適用できます。
 - **スクロール・リサイズ追従**: ウィンドウのリサイズやスクロール（ネストされたスクロールコンテナを含む）に合わせてオーバーレイ位置をリアルタイムに追従します。
 - **重複・非表示要素の自動除外**:
@@ -17,7 +18,7 @@ YAML 形式で指定した CSS セレクタに一致する DOM 要素へ、枠�
   - `display: none` の要素や、描画サイズが 0（幅または高さが 0 以下）の要素は自動的にスキップします。
 - **バッジ位置の自動調整**: 連番バッジは通常、枠線の左上外側に表示されます。要素が画面上端に近く外側へはみ出す場合は、自動的に枠線の左上内側へ配置を切り替えます。
 - **非破壊オーバーレイ**: オーバーレイには `pointer-events: none` を設定しているため、ページ本来のレイアウトやクリック操作を妨げません。
-- **ライト / ダークモード対応**: サイドパネル UI はブラウザ・OS の配色設定（`prefers-color-scheme`）に自動で追従します。
+- **ライト / ダークモード対応**: サイドパネル UI および YAML コードエディタの配色はブラウザ・OS の配色設定（`prefers-color-scheme`）に自動で追従します。
 
 ## 動作要件
 
@@ -52,10 +53,11 @@ YAML 形式で指定した CSS セレクタに一致する DOM 要素へ、枠�
 version: "1.0"
 pages:
   - name: "area定義一覧ページ"
-    url_pattern: "http://.*/area"
+    url_pattern: "http://*/area" # url_pattern_type 省略時は wildcard（* のみが任意文字列に一致）
     startNumber: 5 # 省略時は 1 から採番（ruleset 側で個別上書き可）
     numberingMode: "perRule" # "global"（省略時）または "perRule"（ruleset 側で個別上書き可）
     rounded: true # true: 角丸枠 / false（省略時）: 直角枠（ruleset 側で個別上書き可）
+    fontSize: 12 # バッジ文字サイズ（px、1以上の安全な整数。省略時は 11、ruleset 側で個別上書き可）
     rulesets:
       - name: "画面構成説明"
         rules:
@@ -70,11 +72,19 @@ pages:
       - name: "操作手順説明"
         startNumber: 1
         numberingMode: "global"
+        fontSize: 18 # 親 page の fontSize を個別上書き
         rules:
           - selector: "form button"
             color: "#00AA99"
             padding: 5
             prefix: "手順-"
+  - name: "正規表現で指定するページ"
+    url_pattern_type: "regex" # 明示指定時のみ JavaScript 正規表現として解釈
+    url_pattern: "https://example\\.com/(area|zone)/[0-9]+"
+    rulesets:
+      - name: "共通"
+        rules:
+          - selector: "button"
 ```
 
 ### ルート項目
@@ -89,10 +99,12 @@ pages:
 | キー | 必須 | 型 | デフォルト値 | 説明 |
 | --- | --- | --- | --- | --- |
 | `name` | 必須 | 文字列 | なし | サイドパネルに表示するページパターン名（空でない文字列） |
-| `url_pattern` | 必須 | 文字列 | なし | 現在のタブのフル URL と正規表現の部分一致で照合するパターン（複数一致時は先頭ページ優先） |
+| `url_pattern` | 必須 | 文字列 | なし | 現在のタブのハッシュ（`#` 以降）を除いたフル URL（スキーム・ホスト・ポート・パス・クエリ）と**完全一致**で照合するパターン（`url_pattern_type` に従って解釈。複数一致時は先頭ページ優先） |
+| `url_pattern_type` | 任意 | 文字列 | `"wildcard"` | `url_pattern` の照合方式（`"wildcard"` または `"regex"`。未指定・`null` 時は `"wildcard"`） |
 | `startNumber` | 任意 | 整数 | `1` | ページ内の既定開始番号（`0` 以上の安全な整数） |
 | `numberingMode` | 任意 | 文字列 | `"global"` | ページ内の既定採番方式（`"global"`: 全体採番、`"perRule"`: ルールごとに採番） |
 | `rounded` | 任意 | 真偽値 | `false` | ページ内の既定枠線角丸設定（`true`: 角丸、`false`: 直角） |
+| `fontSize` | 任意 | 整数 | `11` | ページ内の既定バッジ文字サイズ（単位: px、`1` 以上の安全な整数。描画時の実効上限は `256px`） |
 | `rulesets` | 必須 | 配列 | なし | 名前付きルールセットの配列（1 件以上必須） |
 
 ### ルールセット項目（`pages[].rulesets[]`）
@@ -103,6 +115,7 @@ pages:
 | `startNumber` | 任意 | 整数 | 親 `page` の値 | 開始番号の個別上書き（未指定 / `null` 時は親 `page` の値を継承） |
 | `numberingMode` | 任意 | 文字列 | 親 `page` の値 | 採番方式の個別上書き（未指定 / `null` 時は親 `page` の値を継承） |
 | `rounded` | 任意 | 真偽値 | 親 `page` の値 | 角丸設定の個別上書き（未指定 / `null` 時は親 `page` の値を継承） |
+| `fontSize` | 任意 | 整数 | 親 `page` の値 | バッジ文字サイズの個別上書き（`1` 以上の安全な整数。未指定 / `null` 時は親 `page` の値を継承） |
 | `rules` | 必須 | 配列 | なし | 描画ルールの配列（有効なルールが 1 件以上必須） |
 
 ### ルール項目（`pages[].rulesets[].rules[]`）
@@ -118,7 +131,24 @@ pages:
 
 ### バリデーションとエラー時の挙動
 
-- YAML の構文エラー、`version` が `"1.0"`（または数値 `1`）以外の場合、`pages` / `rulesets` / `rules` の必須・型違反、`url_pattern` の不正な正規表現、同一ページ内でのルールセット名重複、`startNumber` / `numberingMode` / `rounded` / `prefix` / `suffix` / `text` の不正な型・値、または有効ルール 0 件の場合は、該当するページ・ルールセット名付きのエラーを表示して処理を中断します。
+- **JSON Schema 正本（`schema.json`）と複数診断の同時検出**:
+  - リポジトリルートの [`schema.json`](schema.json) を設定仕様の正本とし、ビルド時に Ajv の standalone validator を生成してローカルバンドル（`lib/validation.bundle.js`）へ同梱しています。
+  - YAML 編集後 200ms のデバウンスで **① YAML 構文（`yaml` パッケージの AST / `LineCounter`）② JSON Schema ③ 意味検証（正規表現構文・ルールセット名重複・共有 CSS セレクタ検証・不正色 / `padding`・有効ルール 0 件）** を一括実行し、最初の 1 件で打ち切らず複数のエラー・警告を行・列位置付きで同時に収集します。
+  - 各オブジェクト階層（ルート・`pages[]`・`rulesets[]`・`rules[]` オブジェクト）に `additionalProperties: false` を設定しているため、`pading` や `rouned` のような **スキーマ未定義のキー（タイポ等）はエラーとして検出** され、該当キーへ下線表示されます。
+  - エディタ内には `@codemirror/lint` によるエラー／警告のインライン下線・左端ガターマーカー・ホバーツールチップを表示し、エディタ下部のサマリー領域にも件数および `行:列` 付きの一覧を表示します（空文書の場合は `[0, 0]` のポイント診断としてガター・サマリーへ表示）。
+  - **保存・描画適用制御**: 1 件以上の `error` がある間は自動保存および描画適用をブロックし、直前に正常保存されたストレージ値を保護します。`warning` のみの場合は保存・描画適用を許可します。
+  - **Service Worker とサイドパネル双方の独立検証**: `background.js`（Service Worker）と `sidepanel.js` の双方が同一の worker-safe バンドル（`lib/validation.bundle.js`、共有 CSS セレクタ検証含む）を使って独立に再検証を行うため、保存判定が一致します。
+- YAML の構文エラー（重複キー・複数ドキュメント・過剰な alias 展開含む）、`version` が `"1.0"`（または数値 `1`）以外の場合、`pages` / `rulesets` / `rules` の必須・型違反、スキーマ未定義キー、`url_pattern_type` の不正な型・値（`"wildcard"` / `"regex"` 以外）、`url_pattern_type: "regex"` 指定時の不正な正規表現、同一ページ内でのルールセット名重複、`startNumber` / `numberingMode` / `rounded` / `fontSize` / `prefix` / `suffix` / `text` の不正な型・値、または有効ルール 0 件の場合はエラーとして処理を中断します。
+- `url_pattern` / `url_pattern_type` の詳細仕様と破壊的変更:
+  - **ハッシュ除外 URL に対する完全一致**: 照合対象は現在のタブ URL からハッシュ（`#` 以降）を除いた URL（スキーム・ホスト・ポート・パス・クエリを含む）であり、パターン全体が先頭から末尾まで一致する場合のみマッチします（内部的に `^(?:<compiled pattern>)$` でアンカー化されます）。ハッシュのみ異なる URL（例: `/area#a` と `/area#b`）は同一 URL として一致し、後続パス（`/area/detail`）・異なるクエリ（`?page=2`）・別 URL のクエリ値内への部分出現（`?next=https://example.com/area`）には誤マッチしません。
+  - **`"wildcard"`（既定値 / 未指定・`null` 時）**: `*` のみを特殊文字として扱い、`/` を含む 0 文字以上の任意文字列（正規表現の `.*` 相当）に一致します。`.` や `?` を含むその他の正規表現メタ文字（`. ? + ^ $ ( ) [ ] { } | \`）はすべてリテラル文字として自動エスケープされ、大文字・小文字を区別します。全 URL 一致には `url_pattern: "*"` を使用してください。
+  - **`"regex"`**: `url_pattern` を JavaScript の正規表現構文として解釈し、全体を非キャプチャグループ付きで完全一致アンカー化します（`https://a\.example/.*|https://b\.example/.*` のような選択構文や `^...$` 付きパターンでも全体一致として機能します）。全 URL 一致には `url_pattern_type: "regex"` と `url_pattern: ".*"` を指定してください。
+  - **破壊的変更（部分一致・旧正規表現既定からの移行）**:
+    - 従来の部分一致からハッシュ除外 URL への完全一致へ変更されました（スキーマ `version` は `"1.0"` のまま維持します）。たとえば `http://*/area` は `/area/detail` や `/area?page=1` に一致しなくなるため、前方一致や配下ページを含めたい場合は `http://*/area*`（wildcard）や `http://.*/area.*`（`url_pattern_type: "regex"`）のように明示的に書き換えてください。
+    - `url_pattern_type` 省略時のデフォルトは従来の正規表現から `"wildcard"` へ変更されました。保存済みの `annotationsYaml` についても未指定時は `"wildcard"` として解釈され、自動的に旧正規表現へ変換は行いません。既存の正規表現設定をそのまま使う場合は該当ページへ `url_pattern_type: "regex"` を追記するか、ワイルドカード表記へ書き換えてください。
+    - 旧形式（`yamlConfig*`）からの自動移行で生成される URL 固有ページは、移行元 URL からハッシュを除いてエスケープしたパターンに `url_pattern_type: "regex"` を明示出力します（完全一致アンカーは共通処理で付与されます）。共通旧設定（`yamlConfig`）は `url_pattern_type: "regex"`・`url_pattern: ".*"` として生成されます。
+- `fontSize` は `1` 以上の安全な整数（px 単位）のみを受理します（文字列・小数・`0` 以下・真偽値・配列・オブジェクト・安全整数上限超はエラー）。未指定または `null` の場合は `ruleset` → `page` → 既定値 `11` の順で継承します。
+- バッジの高さ・最小幅・左右余白および画面上端での内側 / 外側配置判定は `fontSize` に連動して自動調整されます（既定 `11` 指定時は従来どおり `height: 18px`、`min-width: 18px`、`padding: 0 5px` を維持します）。`256` を超える有効な整数が指定された場合も設定の保存・描画適用はブロックせず、入力値を保持したまま描画時は実効 `256px` へクランプし、警告領域に実効 `256px` で描画した旨の警告を 1 件表示します。
 - `prefix` / `suffix` / `text` などの必須型検証は `selector` 検証より先に実行されるため、不正な `selector` を含むルールであっても型違反は見逃されずエラーとなります。
 - 個別ルール内の不正な CSS セレクタやオブジェクトでないエントリは警告を記録してスキップし、残りの有効なルールを適用します。
 - `color` は文字列のみ、`padding` は 0 以上の有限数値のみを受理します（配列・真偽値・数値文字列などの暗黙変換は行いません）。型不正・不正な色・負数が指定された場合は、警告を記録したうえでデフォルト値（`#FF3B30` / `0`）を使用します。
@@ -159,21 +189,63 @@ pages:
 
 - `chrome://` ページや Chrome ウェブストアなど、Chrome のセキュリティ仕様によりスクリプト注入が禁止されているページでは動作しません。
 
+## 開発・ビルド・テスト手順
+
+ビルド済みバンドル（`lib/sidepanel-editor.bundle.js` および `lib/validation.bundle.js`）はリポジトリにコミットされているため、拡張機能をそのまま読み込んで利用する場合はビルド不要です。エディタ関連のソースコード（`src/editor/`）、バリデーション関連ソース（`src/validation/`）、または `schema.json` を変更した場合は、以下の手順でローカルバンドルを再生成してください。
+
+### ローカルバンドルの再生成
+
+```bash
+npm install
+npm run build
+# 個別ビルドも可能:
+# npm run build:editor
+# npm run build:validation
+```
+
+- `scripts/build-sidepanel-editor.mjs` が `esbuild` を用いて `src/editor/codemirror-editor.js` を単一の IIFE バンドル `lib/sidepanel-editor.bundle.js` へ出力します。
+- `scripts/build-validation.mjs` が `schema.json` から Ajv の standalone validator を生成し、`yaml` パッケージおよび `postcss-selector-parser` ベースの共有 CSS セレクタ検証と合わせて worker-safe IIFE バンドル `lib/validation.bundle.js` へ出力します。
+- 生成物 `lib/sidepanel-editor.bundle.js` および `lib/validation.bundle.js` はコミット管理対象です（`npm run build && git diff --exit-code -- lib/sidepanel-editor.bundle.js lib/validation.bundle.js` で再生成差分が残らないことを確認してください）。
+- **Manifest V3 CSP 方針**: 外部 CDN からの読み込み、インラインスクリプト、`eval` / `new Function`、および `eval` 系 sourcemap は一切使用せず、ローカルスクリプトのみで完結する構成を維持しています（両ビルドスクリプトとも `eval()` / `new Function()` 混入チェックを自動実行します）。
+
+### 自動テストの実行
+
+```bash
+gjs tests/run-tests.js
+# または npm test
+```
+
 ## ファイル構成
 
 ```text
 .
-├── manifest.json       # Chrome 拡張機能マニフェスト（Manifest V3）
-├── background.js       # サイドパネル制御およびストレージ更新直列化・リビジョン仲介 Service Worker
-├── sidepanel.html      # サイドパネル UI の HTML / CSS
-├── config.js           # YAML パース・バリデーション・URL マッチング・ルールセット解決
-├── sidepanel.js        # ストレージ管理・UI 同期・ルールセット切替・タブ通信
-├── content.js          # オーバーレイ（枠線・連番バッジ）描画・位置追従・クリア処理
+├── manifest.json                         # Chrome 拡張機能マニフェスト（Manifest V3）
+├── schema.json                           # Webpage Annotator YAML 設定の JSON Schema 正本
+├── package.json                          # CodeMirror 6 / yaml / Ajv / esbuild 依存定義とビルド・テストスクリプト
+├── package-lock.json                     # npm 依存ロックファイル
+├── background.js                         # サイドパネル制御およびストレージ更新直列化・独立再検証 Service Worker
+├── sidepanel.html                        # サイドパネル UI の HTML / CSS（CodeMirror コンテナ・診断サマリー配置）
+├── config.js                             # YAML AST 診断・JSON Schema + 意味検証・URL マッチング・ルールセット解決
+├── sidepanel.js                          # ストレージ管理・リアルタイム診断・UI 同期・ルールセット切替・タブ通信
+├── content.js                            # オーバーレイ（枠線・連番バッジ）描画・位置追従・クリア処理
+├── scripts/
+│   ├── build-sidepanel-editor.mjs        # esbuild によるエディタローカルバンドル生成スクリプト
+│   └── build-validation.mjs              # Ajv standalone + YAML + セレクタ検証のローカルバンドル生成スクリプト
+├── src/
+│   ├── editor/
+│   │   ├── codemirror-editor.js          # CodeMirror 6 構成（YAML ハイライト・lint・テーマ・キーマップ）とバンドルエントリ
+│   │   ├── yaml-editor-adapter.js        # 本番用 YamlEditorAdapter 実装
+│   │   └── textarea-editor-adapter.js    # 非ブラウザ / gjs テスト用エディタアダプタ実装
+│   └── validation/
+│       ├── selector-validator.js         # window / Service Worker 共通の同期 CSS セレクタ検証器
+│       └── validation-bundle-entry.js    # worker-safe バリデーションバンドルのエントリポイント
 ├── lib/
-│   └── js-yaml.min.js  # YAML パーサライブラリ（js-yaml）
+│   ├── js-yaml.min.js                    # 旧パーサ互換テスト参照用
+│   ├── sidepanel-editor.bundle.js        # CodeMirror 6 + lint + YAML 言語モードのローカルバンドル（コミット管理対象）
+│   └── validation.bundle.js              # Ajv standalone + yaml + セレクタ検証のローカルバンドル（コミット管理対象）
 ├── tests/
-│   └── run-tests.js    # 自動テストスイート（gjs）
-└── test.html           # 動作確認用サンプルページ
+│   └── run-tests.js                      # 自動テストスイート（gjs）
+└── test.html                             # 動作確認用サンプルページ
 ```
 
 ## ライセンス

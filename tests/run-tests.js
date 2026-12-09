@@ -149,8 +149,23 @@ class MockElement {
     this._listeners.get(type).push(listener);
   }
 
+  removeEventListener(type, listener) {
+    const handlers = this._listeners.get(type);
+    if (!handlers) {
+      return;
+    }
+    const idx = handlers.indexOf(listener);
+    if (idx >= 0) {
+      handlers.splice(idx, 1);
+    }
+  }
+
+  focus() {
+    this._focused = true;
+  }
+
   dispatchEvent(type, event = {}) {
-    const handlers = this._listeners.get(type) || [];
+    const handlers = [...(this._listeners.get(type) || [])];
     for (const handler of handlers) {
       handler(event);
     }
@@ -201,15 +216,40 @@ const loadJsYaml = () => {
   return jsyaml;
 };
 
-const createConfigEnv = (jsyaml) => {
+let cachedValidationBundle = null;
+const loadValidationBundle = () => {
+  if (cachedValidationBundle) {
+    return cachedValidationBundle;
+  }
+  const source = readTextFile("lib/validation.bundle.js");
+  const sandboxGlobal = {};
+  const fn = new Function("globalThis", "window", "self", `${source}\nreturn globalThis.__webpageAnnotatorValidation;`);
+  const bundle = fn(sandboxGlobal, undefined, sandboxGlobal);
+  if (!bundle || !bundle.yaml || typeof bundle.validateSchema !== "function") {
+    throw new Error("validation.bundle.js のロードに失敗しました");
+  }
+  cachedValidationBundle = bundle;
+  return bundle;
+};
+
+const createConfigEnv = (jsyaml, options = {}) => {
   const mockWindow = { jsyaml };
-  const mockDocument = {
-    createDocumentFragment: () => new MockDocumentFragment(),
-    createElement: (tag) => new MockElement(tag),
-  };
-  const mockCSS = {
-    supports: (_prop, value) => /^#[0-9a-fA-F]{3,6}$/.test(value) || value === "red" || value === "blue",
-  };
+  if (options.disableValidationBundle !== true) {
+    mockWindow.__webpageAnnotatorValidation = options.validationBundle || loadValidationBundle();
+  }
+  const mockDocument =
+    options.document !== undefined
+      ? options.document
+      : {
+          createDocumentFragment: () => new MockDocumentFragment(),
+          createElement: (tag) => new MockElement(tag),
+        };
+  const mockCSS =
+    options.CSS !== undefined
+      ? options.CSS
+      : {
+          supports: (_prop, value) => /^#[0-9a-fA-F]{3,6}$/.test(value) || value === "red" || value === "blue",
+        };
 
   const source = readTextFile("config.js");
   const fn = new Function("window", "document", "CSS", source);
@@ -318,6 +358,11 @@ const createSharedStorageHub = (options = {}) => {
         const normalized = String(relPath).replace(/^\.\//, "");
         if (normalized === "lib/js-yaml.min.js") {
           bgGlobal.jsyaml = options.jsyaml || jsyaml;
+        } else if (normalized === "lib/validation.bundle.js") {
+          if (options.disableValidationBundle !== true) {
+            bgGlobal.__webpageAnnotatorValidation =
+              options.validationBundle || loadValidationBundle();
+          }
         } else {
           const scriptSource = readTextFile(normalized);
           const scriptFn = new Function("globalThis", "self", scriptSource);
@@ -375,7 +420,9 @@ const createSidepanelEnv = (
     "current-page-name": new MockElement("span", { id: "current-page-name", connected: true }),
     "current-ruleset-name": new MockElement("span", { id: "current-ruleset-name", connected: true }),
     "ruleset-select": new MockElement("select", { id: "ruleset-select", connected: true }),
+    "yaml-editor-label": new MockElement("div", { id: "yaml-editor-label", connected: true }),
     "yaml-input": new MockElement("textarea", { id: "yaml-input", connected: true }),
+    "diagnostics-summary": new MockElement("section", { id: "diagnostics-summary", connected: true }),
     "apply-btn": new MockElement("button", { id: "apply-btn", connected: true }),
     "clear-btn": new MockElement("button", { id: "clear-btn", connected: true }),
     "status-message": new MockElement("div", { id: "status-message", connected: true }),
@@ -413,6 +460,9 @@ const createSidepanelEnv = (
       timers.delete(id);
     },
   };
+  if (typeof options.matchMedia === "function") {
+    mockWindow.matchMedia = options.matchMedia;
+  }
 
   const runTimers = () => {
     const callbacks = [...timers.values()];
@@ -606,9 +656,21 @@ const createSidepanelEnv = (
     };
   }
 
+  if (options.disableValidationBundle !== true) {
+    mockWindow.__webpageAnnotatorValidation = options.validationBundle || loadValidationBundle();
+  }
+
   const configSource = readTextFile("config.js");
   const configFn = new Function("window", "document", "CSS", configSource);
   configFn(mockWindow, mockDocument, mockCSS);
+
+  if (options.editorApi !== undefined) {
+    mockWindow.__webpageAnnotatorEditor = options.editorApi;
+  } else if (options.disableEditorBundle !== true) {
+    const editorAdapterSource = readTextFile("src/editor/textarea-editor-adapter.js");
+    const editorAdapterFn = new Function("window", "document", editorAdapterSource);
+    editorAdapterFn(mockWindow, mockDocument);
+  }
 
   const source = readTextFile("sidepanel.js");
   const fn = new Function("window", "document", "CSS", "chrome", source);
@@ -722,6 +784,7 @@ const createContentEnv = (pageElements = [], options = {}) => {
 
   const mockWindow = {
     location: options.href !== undefined ? { href: options.href } : undefined,
+    innerHeight: options.innerHeight !== undefined ? options.innerHeight : 800,
     getComputedStyle: (el) => ({ display: el._computedDisplay || "block" }),
     requestAnimationFrame: (cb) => {
       cb();
@@ -910,7 +973,7 @@ test("config: page の name・url_pattern の必須チェックと正規表現�
   assertThrows(
     () =>
       config.parseAndValidateConfig(
-        'version: "1.0"\npages:\n  - name: "一覧"\n    url_pattern: "[unclosed"\n    rulesets:\n      - name: "rs"\n        rules:\n          - selector: "a"\n'
+        'version: "1.0"\npages:\n  - name: "一覧"\n    url_pattern_type: "regex"\n    url_pattern: "[unclosed"\n    rulesets:\n      - name: "rs"\n        rules:\n          - selector: "a"\n'
       ),
     'ページ "一覧": \'url_pattern\' の正規表現が不正です',
     "不正な正規表現 url_pattern はエラーであるべき"
@@ -1023,6 +1086,126 @@ test("config: startNumber / numberingMode / rounded は page を既定とし rul
   assertEqual(overridden.rounded, false, "ruleset の rounded: false で上書きできるべき");
 });
 
+test("config: fontSize defaults to 11 and inherits page value when ruleset is omitted or null", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(config.DEFAULT_FONT_SIZE, 11, "DEFAULT_FONT_SIZE は 11 であるべき");
+
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "既定ページ"',
+    '    url_pattern: "/default"',
+    "    rulesets:",
+    '      - name: "未指定ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "nullページ"',
+    '    url_pattern: "/null"',
+    "    fontSize: null",
+    "    rulesets:",
+    '      - name: "null継承ルールセット"',
+    "        fontSize: null",
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "継承ページ"',
+    '    url_pattern: "/inherit"',
+    "    fontSize: 16",
+    "    rulesets:",
+    '      - name: "未指定で継承"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "nullで継承"',
+    "        fontSize:",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "個別上書き"',
+    "        fontSize: 24",
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const parsed = config.parseAndValidateConfig(yamlText);
+  assertEqual(parsed.pages[0].fontSize, 11, "page 未指定時の fontSize は 11 であるべき");
+  assertEqual(parsed.pages[0].rulesets[0].fontSize, 11, "ruleset 未指定時はデフォルト 11 であるべき");
+
+  assertEqual(parsed.pages[1].fontSize, 11, "page fontSize: null 時は 11 へフォールバックするべき");
+  assertEqual(parsed.pages[1].rulesets[0].fontSize, 11, "ruleset fontSize: null 時は親 page の 11 を継承するべき");
+
+  assertEqual(parsed.pages[2].fontSize, 16, "page の fontSize: 16 が解決されるべき");
+  const [inherited, nullInherited, overridden] = parsed.pages[2].rulesets;
+  assertEqual(inherited.fontSize, 16, "ruleset 未指定時は親 page の fontSize を継承するべき");
+  assertEqual(nullInherited.fontSize, 16, "ruleset fontSize: null 時は親 page の fontSize を継承するべき");
+  assertEqual(overridden.fontSize, 24, "ruleset の fontSize 指定で個別上書きできるべき");
+});
+
+test("config: fontSize rejects non-positive non-integers and unsafe values", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(
+    config.DEFAULT_YAML.includes("fontSize"),
+    false,
+    "DEFAULT_YAML には fontSize を含めず既定 11 運用を維持するべき"
+  );
+  const defaultParsed = config.parseAndValidateConfig(config.DEFAULT_YAML);
+  assertEqual(defaultParsed.pages[0].fontSize, 11, "DEFAULT_YAML の page fontSize は 11 であるべき");
+  assertEqual(defaultParsed.pages[0].rulesets[0].fontSize, 11, "DEFAULT_YAML の ruleset fontSize は 11 であるべき");
+
+  const validFixtures = [
+    ["1", 1],
+    ["256", 256],
+    ["257", 257],
+    ["1000", 1000],
+    ["9007199254740991", Number.MAX_SAFE_INTEGER],
+  ];
+  for (const [literal, expected] of validFixtures) {
+    const parsedPage = config.parseAndValidateConfig(
+      makeSinglePageYaml({ pageLines: [`    fontSize: ${literal}`] })
+    );
+    assertEqual(parsedPage.pages[0].fontSize, expected, `page fontSize: ${literal} がそのまま保存されるべき`);
+    assertEqual(
+      parsedPage.pages[0].rulesets[0].fontSize,
+      expected,
+      `ruleset へ fontSize: ${literal} がそのまま継承されるべき`
+    );
+
+    const parsedRs = config.parseAndValidateConfig(
+      makeSinglePageYaml({ rulesetLines: [`        fontSize: ${literal}`] })
+    );
+    assertEqual(
+      parsedRs.pages[0].rulesets[0].fontSize,
+      expected,
+      `ruleset fontSize: ${literal} がそのまま保存されるべき`
+    );
+  }
+
+  const invalidFixtures = [
+    ['"14"', "数値文字列"],
+    ['"14px"', "px付き文字列"],
+    ["12.5", "小数"],
+    ["0", "0"],
+    ["-1", "負数"],
+    ["true", "真偽値"],
+    ["[]", "配列"],
+    ["{}", "オブジェクト"],
+    [".nan", "NaN"],
+    [".inf", "Infinity"],
+    ["-.inf", "-Infinity"],
+    ["9007199254740992", "MAX_SAFE_INTEGER + 1"],
+  ];
+
+  for (const [literal, desc] of invalidFixtures) {
+    assertThrows(
+      () => config.parseAndValidateConfig(makeSinglePageYaml({ pageLines: [`    fontSize: ${literal}`] })),
+      'ページ "テストページ": \'fontSize\' は 1 以上の安全な整数で指定してください。',
+      `page レベルの不正 fontSize (${desc}: ${literal}) はエラーであるべき`
+    );
+    assertThrows(
+      () => config.parseAndValidateConfig(makeSinglePageYaml({ rulesetLines: [`        fontSize: ${literal}`] })),
+      'ページ "テストページ" > ルールセット "画面構成説明": \'fontSize\' は 1 以上の安全な整数で指定してください。',
+      `ruleset レベルの不正 fontSize (${desc}: ${literal}) はエラーであるべき`
+    );
+  }
+});
+
 test("config: page / ruleset レベルの不正オプションおよび rule の不正 prefix / suffix / text は箇所付きエラーで中断する", () => {
   const { config } = createConfigEnv(jsyaml);
   assertThrows(
@@ -1103,20 +1286,22 @@ test("config: normalizeUrlKey はハッシュのみ除去しクエリは保持�
   assertEqual(config.normalizeUrlKey(undefined), null, "undefined は null を返すべき");
 });
 
-test("config: findMatchingPage は正規表現の部分一致で評価し複数一致時は先頭ページを優先する", () => {
+test("config: findMatchingPage は正規表現の完全一致で評価し複数一致時は先頭ページを優先する", () => {
   const { config } = createConfigEnv(jsyaml);
   const parsed = config.parseAndValidateConfig(
     [
       'version: "1.0"',
       "pages:",
       '  - name: "area詳細"',
+      '    url_pattern_type: "regex"',
       '    url_pattern: "http://.*/area\\\\?mode=detail"',
       "    rulesets:",
       '      - name: "詳細"',
       "        rules:",
       '          - selector: "h1"',
       '  - name: "area共通"',
-      '    url_pattern: "http://.*/area"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "http://.*/area.*"',
       "    rulesets:",
       '      - name: "共通"',
       "        rules:",
@@ -1131,7 +1316,7 @@ test("config: findMatchingPage は正規表現の部分一致で評価し複数�
   assertEqual(detailMatch && detailMatch.name, "area詳細", "複数マッチ時は先頭ページを優先するべき");
 
   const commonMatch = config.findMatchingPage(parsed.pages, "http://localhost:8080/area/list");
-  assertEqual(commonMatch && commonMatch.name, "area共通", "部分一致で2番目のページにマッチするべき");
+  assertEqual(commonMatch && commonMatch.name, "area共通", "完全一致で2番目のページにマッチするべき");
 
   assertEqual(
     config.findMatchingPage(parsed.pages, "https://other.example.com/home"),
@@ -1139,6 +1324,680 @@ test("config: findMatchingPage は正規表現の部分一致で評価し複数�
     "未一致時は null を返すべき"
   );
   assertEqual(config.findMatchingPage(parsed.pages, ""), null, "空URL時は null を返すべき");
+});
+
+test("config: url_pattern_type defaults to wildcard when omitted or null and supports explicit wildcard and regex", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(config.URL_PATTERN_TYPE_WILDCARD, "wildcard", "URL_PATTERN_TYPE_WILDCARD は 'wildcard' であるべき");
+  assertEqual(config.URL_PATTERN_TYPE_REGEX, "regex", "URL_PATTERN_TYPE_REGEX は 'regex' であるべき");
+  assertEqual(config.DEFAULT_URL_PATTERN_TYPE, "wildcard", "DEFAULT_URL_PATTERN_TYPE は 'wildcard' であるべき");
+
+  const defaultParsed = config.parseAndValidateConfig(config.DEFAULT_YAML);
+  assertEqual(defaultParsed.pages[0].urlPatternType, "wildcard", "DEFAULT_YAML の url_pattern_type は wildcard であるべき");
+  assertEqual(defaultParsed.pages[0].urlPattern, "*", "DEFAULT_YAML の url_pattern は '*' であるべき");
+  assertEqual(
+    config.findMatchingPage(defaultParsed.pages, "http://localhost:8080/area") !== null,
+    true,
+    "DEFAULT_YAML の wildcard '*' はドットを含まない URL にも一致するべき"
+  );
+
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "省略ページ"',
+    '    url_pattern: "https://example.com/omitted/*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "nullページ"',
+    '    url_pattern_type: null',
+    '    url_pattern: "https://example.com/null/*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "明示wildcardページ"',
+    '    url_pattern_type: "wildcard"',
+    '    url_pattern: "https://example.com/wild/*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "明示regexページ"',
+    '    url_pattern_type: "regex"',
+    '    url_pattern: "https://example\\\\.com/(area|zone)/[0-9]+"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+
+  const parsed = config.parseAndValidateConfig(yamlText);
+  assertEqual(parsed.pages[0].urlPatternType, "wildcard", "未指定時は wildcard であるべき");
+  assertEqual(parsed.pages[1].urlPatternType, "wildcard", "null 指定時は wildcard であるべき");
+  assertEqual(parsed.pages[2].urlPatternType, "wildcard", "明示 wildcard が解決されるべき");
+  assertEqual(parsed.pages[3].urlPatternType, "regex", "明示 regex が解決されるべき");
+
+  const invalidTypes = [
+    ['"glob"', "未許容文字列"],
+    ['""', "空文字"],
+    ['"Wildcard"', "大文字違い"],
+    ['"REGEX"', "大文字REGEX"],
+    ["123", "数値"],
+    ["true", "真偽値"],
+    ["[]", "配列"],
+    ["{}", "オブジェクト"],
+  ];
+  for (const [literal, desc] of invalidTypes) {
+    assertThrows(
+      () =>
+        config.parseAndValidateConfig(
+          makeSinglePageYaml({ pageLines: [`    url_pattern_type: ${literal}`] })
+        ),
+      'ページ "テストページ": \'url_pattern_type\' は "wildcard" または "regex" で指定してください。',
+      `不正な url_pattern_type (${desc}: ${literal}) はページ名付きエラーであるべき`
+    );
+  }
+});
+
+test("config: wildcard mode expands only asterisk, escapes regex metacharacters, and is case-sensitive", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "ユーザー編集"',
+      '    url_pattern: "https://example.com/users/*/edit?tab=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "メタ文字リテラル"',
+      '    url_pattern_type: "wildcard"',
+      '    url_pattern: "https://example.com/a+b(c)[d]{1}|^$\\\\?x=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "未閉じ角括弧リテラル"',
+      '    url_pattern: "https://example.com/[unclosed"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  // * は 0文字以上・/ を含む任意文字列に一致
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users//edit?tab=1")?.name,
+    "ユーザー編集",
+    "* は 0 文字に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/123/edit?tab=1")?.name,
+    "ユーザー編集",
+    "* は通常セグメントに一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/org/123/edit?tab=1")?.name,
+    "ユーザー編集",
+    "* は / を含む複数セグメントに一致するべき"
+  );
+
+  // . や ? が正規表現メタ文字として解釈されないこと
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://exampleXcom/users/123/edit?tab=1"),
+    null,
+    ". はリテラル一致し任意文字にはマッチしないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/123/edittab=1"),
+    null,
+    "? はリテラル一致し直前文字の省略扱いにならないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/users/123/editXtab=1"),
+    null,
+    "? は任意1文字のワイルドカードとして扱われないべき"
+  );
+
+  // 大文字・小文字を区別すること
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/Users/123/edit?tab=1"),
+    null,
+    "wildcard モードは大文字・小文字を区別するべき"
+  );
+
+  // 全メタ文字（. ? + ^ $ ( ) [ ] { } | \）がリテラル一致すること
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/a+b(c)[d]{1}|^$\\?x=1")?.name,
+    "メタ文字リテラル",
+    "すべての正規表現メタ文字がリテラル文字として一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/aaabcd"),
+    null,
+    "メタ文字が正規表現構文として誤マッチしないべき"
+  );
+
+  // 未閉じの [ も wildcard モードではリテラルとして有効
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/[unclosed")?.name,
+    "未閉じ角括弧リテラル",
+    "wildcard モードでは [unclosed がエラーにならずリテラル一致するべき"
+  );
+});
+
+test("config: regex mode compiles url_pattern as JavaScript RegExp and rejects invalid syntax", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "正規表現ページ"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "https://example\\\\.com/(area|zone)/[0-9]+"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area/42")?.name,
+    "正規表現ページ",
+    "regex モードで area/42 に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/zone/999")?.name,
+    "正規表現ページ",
+    "regex モードで zone/999 に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area/abc"),
+    null,
+    "regex モードで [0-9]+ に一致しない URL は null であるべき"
+  );
+
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        [
+          'version: "1.0"',
+          "pages:",
+          '  - name: "不正正規表現"',
+          '    url_pattern_type: "regex"',
+          '    url_pattern: "[unclosed"',
+          "    rulesets:",
+          '      - name: "rs"',
+          "        rules:",
+          '          - selector: "a"',
+        ].join("\n")
+      ),
+    'ページ "不正正規表現": \'url_pattern\' の正規表現が不正です',
+    "regex モードで不正構文の url_pattern はページ名付きエラーであるべき"
+  );
+});
+
+test("config: catch-all detection is URL pattern type aware", () => {
+  const { config } = createConfigEnv(jsyaml);
+  assertEqual(typeof config.isCatchAllPattern, "function", "isCatchAllPattern がエクスポートされるべき");
+
+  // wildcard (explicit / omitted / null)
+  assertEqual(config.isCatchAllPattern("*", "wildcard"), true, "wildcard '*' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("**", "wildcard"), true, "wildcard '**' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("***", "wildcard"), true, "wildcard '***' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("*"), true, "type 省略の '*' は wildcard catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("**", null), true, "type null の '**' は wildcard catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("a*b", "wildcard"), false, "wildcard 'a*b' は catch-all ではないべき");
+  assertEqual(config.isCatchAllPattern(".*"), false, "type 省略の '.*' は wildcard 扱いであり catch-all ではないべき");
+  assertEqual(config.isCatchAllPattern(".*", "wildcard"), false, "wildcard '.*' は catch-all ではないべき");
+  assertEqual(config.isCatchAllPattern("^.*$", "wildcard"), false, "wildcard '^.*$' は catch-all ではないべき");
+
+  // regex
+  assertEqual(config.isCatchAllPattern(".*", "regex"), true, "regex '.*' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("^.*$", "regex"), true, "regex '^.*$' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("^.*", "regex"), true, "regex '^.*' は catch-all であるべき");
+  assertEqual(config.isCatchAllPattern("*", "regex"), false, "regex '*' は catch-all ではないべき");
+  assertEqual(
+    config.isCatchAllPattern("https://example\\.com/.*", "regex"),
+    false,
+    "特定ホスト付き regex は catch-all ではないべき"
+  );
+});
+
+test("config: legacy migration emits explicit regex URL pattern type", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const migrated = config.migrateLegacyConfigs([
+    {
+      key: "yamlConfig:https://example.com/area",
+      url: "https://example.com/area",
+      yaml: 'rules:\n  - selector: "button"\n    color: "#007AFF"\n',
+    },
+    {
+      key: "yamlConfig",
+      url: null,
+      yaml: 'rules:\n  - selector: "a"\n    color: "#FF3B30"\n',
+    },
+  ]);
+
+  const rawDoc = jsyaml.load(migrated.yamlText);
+  assertEqual(rawDoc.pages.length, 2, "URL固有ページと共通ページの2件が生成されるべき");
+  assertEqual(
+    rawDoc.pages[0].url_pattern_type,
+    "regex",
+    "URL固有の移行ページは明示的に url_pattern_type: 'regex' を出力するべき"
+  );
+  assertEqual(
+    rawDoc.pages[1].url_pattern_type,
+    "regex",
+    "共通の移行ページは明示的に url_pattern_type: 'regex' を出力するべき"
+  );
+  assertEqual(rawDoc.pages[1].url_pattern, ".*", "共通の移行ページは regex catch-all '.*' であるべき");
+
+  const parsed = config.parseAndValidateConfig(migrated.yamlText);
+  assertEqual(parsed.pages[0].urlPatternType, "regex", "パース後も URL固有ページは regex であるべき");
+  assertEqual(parsed.pages[1].urlPatternType, "regex", "パース後も共通ページは regex であるべき");
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area#section")?.name,
+    "移行: https://example.com/area",
+    "移行された URL固有ページがハッシュ除外URLに完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area?x=1")?.name,
+    "移行された共通設定",
+    "異なるクエリ付きURLはURL固有ページに一致せず共通ページへフォールバックするべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "http://localhost:8080/other")?.name,
+    "移行された共通設定",
+    "移行された共通ページがドットを含まないURLにも一致するべき"
+  );
+
+  // 既存 YAML に type 省略の '.*'（wildcard 扱い）がある場合、catch-all 扱いせず共通ページを別生成する
+  const existingWithOmittedDotStar = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "ドット付きページ"',
+    '    url_pattern: ".*"',
+    "    rulesets:",
+    '      - name: "既存ルール"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+  const migratedWithOmittedDotStar = config.migrateLegacyConfigs(
+    [{ key: "yamlConfig", url: null, yaml: 'rules:\n  - selector: "h1"\n' }],
+    { existingYaml: existingWithOmittedDotStar }
+  );
+  const rawAfterDotStar = jsyaml.load(migratedWithOmittedDotStar.yamlText);
+  assertEqual(
+    rawAfterDotStar.pages.length,
+    2,
+    "type 省略の '.*' は wildcard 扱いであり catch-all 統合されないべき"
+  );
+  assertEqual(rawAfterDotStar.pages[1].url_pattern_type, "regex", "追加された共通ページは regex であるべき");
+  assertEqual(rawAfterDotStar.pages[1].url_pattern, ".*", "追加された共通ページは '.*' であるべき");
+
+  // 既存 YAML に wildcard catch-all '*' がある場合はそこへ統合し、URL固有ページを前へ挿入する
+  const migratedWithWildcardCatchAll = config.migrateLegacyConfigs(
+    [
+      {
+        key: "yamlConfig:https://example.com/only",
+        url: "https://example.com/only",
+        yaml: 'rules:\n  - selector: "button"\n',
+      },
+      {
+        key: "yamlConfig",
+        url: null,
+        yaml: 'rules:\n  - selector: "h2"\n',
+      },
+    ],
+    { existingYaml: config.DEFAULT_YAML }
+  );
+  const parsedWildcard = config.parseAndValidateConfig(migratedWithWildcardCatchAll.yamlText);
+  assertEqual(parsedWildcard.pages.length, 2, "既存 wildcard '*' へ共通設定が統合され合計2ページであるべき");
+  assertEqual(parsedWildcard.pages[0].name, "移行: https://example.com/only", "URL固有ページが先頭に来るべき");
+  assertEqual(parsedWildcard.pages[1].urlPattern, "*", "2番目が既存 wildcard '*' catch-all であるべき");
+  assertEqual(
+    parsedWildcard.pages[1].rulesets.some((rs) => rs.name === "移行された共通ルールセット"),
+    true,
+    "共通設定が既存 wildcard '*' ページへ統合されるべき"
+  );
+});
+
+test("config: omitted url_pattern '.*' behaves as wildcard literal dot and only matches all URLs with regex type", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const omittedParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "省略ドットアスタリスク"',
+      '    url_pattern: ".*"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+  assertEqual(omittedParsed.pages[0].urlPatternType, "wildcard", "type 省略の '.*' は wildcard として解釈されるべき");
+  assertEqual(
+    config.findMatchingPage(omittedParsed.pages, ".example.com/area")?.name,
+    "省略ドットアスタリスク",
+    "先頭リテラル '.' で始まる文字列には一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(omittedParsed.pages, "https://example.com/area"),
+    null,
+    "通常 URL は先頭が '.' ではないため完全一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(omittedParsed.pages, "http://localhost:8080/area"),
+    null,
+    "リテラル '.' を含まない URL には一致しないべき"
+  );
+
+  const regexParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "明示regex全一致"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: ".*"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+  assertEqual(
+    config.findMatchingPage(regexParsed.pages, "https://example.com/area")?.name,
+    "明示regex全一致",
+    "regex '.*' はドットあり URL に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(regexParsed.pages, "http://localhost:8080/area")?.name,
+    "明示regex全一致",
+    "regex '.*' はドットなし URL にも一致するべき"
+  );
+});
+
+test("config: URL pattern exact matching rejects trailing paths and different queries", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "areaトップ"',
+      '    url_pattern: "https://example.com/area"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "クエリpage1"',
+      '    url_pattern: "https://example.com/list?page=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area")?.name,
+    "areaトップ",
+    "完全一致する URL には一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area/detail"),
+    null,
+    "後続パス /area/detail は完全一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area?foo=1"),
+    null,
+    "未指定のクエリ付き URL は完全一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/list?page=1")?.name,
+    "クエリpage1",
+    "同一クエリの URL には一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/list?page=2"),
+    null,
+    "異なるクエリ ?page=2 は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/list?page=1&sort=asc"),
+    null,
+    "余分なクエリパラメータ付き URL は一致しないべき"
+  );
+});
+
+test("config: URL pattern ignores hash but rejects URL embedded in query", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "areaページ"',
+      '    url_pattern: "https://example.com/area"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "クエリ付きページ"',
+      '    url_pattern: "https://example.com/area?page=1"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area#a")?.name,
+    "areaページ",
+    "ハッシュ #a は除外されて一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area#b")?.name,
+    "areaページ",
+    "ハッシュ #b も除外されて同一ページに一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://example.com/area?page=1#section2")?.name,
+    "クエリ付きページ",
+    "クエリを保持しつつハッシュのみ除外して一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://other.example/?next=https://example.com/area"),
+    null,
+    "別 URL のクエリ値内に部分出現する場合は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "#only-hash"),
+    null,
+    "ハッシュのみの不正 URL は null であるべき"
+  );
+});
+
+test("config: full match anchors alternation and pre-anchored regex as a group", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const parsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "選択構文"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "https://a\\\\.example/x|https://b\\\\.example/y"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+      '  - name: "既存アンカー付き"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "^https://c\\\\.example/z$"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://a.example/x")?.name,
+    "選択構文",
+    "選択構文の左枝に完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://b.example/y")?.name,
+    "選択構文",
+    "選択構文の右枝に完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://a.example/x/extra"),
+    null,
+    "選択構文の左枝に後続パスがある場合は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://evil.example/?u=https://b.example/y"),
+    null,
+    "選択構文の右枝に前方テキストがある場合は一致しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://c.example/z")?.name,
+    "既存アンカー付き",
+    "既存 ^...$ 付きパターンが完全一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://c.example/z#hash")?.name,
+    "既存アンカー付き",
+    "既存 ^...$ 付きパターンもハッシュ除外後に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(parsed.pages, "https://c.example/z/more"),
+    null,
+    "既存 ^...$ 付きパターンに後続パスがある場合は一致しないべき"
+  );
+
+  // 非キャプチャグループ脱出を試みる不正正規表現がラップで隠蔽されないこと
+  assertThrows(
+    () =>
+      config.parseAndValidateConfig(
+        [
+          'version: "1.0"',
+          "pages:",
+          '  - name: "グループ脱出不正正規表現"',
+          '    url_pattern_type: "regex"',
+          '    url_pattern: "a)(?:b"',
+          "    rulesets:",
+          '      - name: "rs"',
+          "        rules:",
+          '          - selector: "a"',
+        ].join("\n")
+      ),
+    'ページ "グループ脱出不正正規表現": \'url_pattern\' の正規表現が不正です',
+    "^(?:...)$ ラップで不正な括弧が隠蔽されず構文エラーになるべき"
+  );
+});
+
+test("config: wildcard and regex both full-match normalized URL", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const wildcardParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "ワイルドカード完全一致"',
+      '    url_pattern_type: "wildcard"',
+      '    url_pattern: "https://example.com/items/*/view"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+  const regexParsed = config.parseAndValidateConfig(
+    [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "正規表現完全一致"',
+      '    url_pattern_type: "regex"',
+      '    url_pattern: "https://example\\\\.com/items/.*/view"',
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n")
+  );
+
+  const testCases = [
+    ["https://example.com/items/42/view", true],
+    ["https://example.com/items/42/view#top", true],
+    ["https://example.com/items/42/view/edit", false],
+    ["https://example.com/items/42/view?tab=1", false],
+    ["https://other.example/?r=https://example.com/items/42/view", false],
+  ];
+  for (const [url, shouldMatch] of testCases) {
+    assertEqual(
+      config.findMatchingPage(wildcardParsed.pages, url) !== null,
+      shouldMatch,
+      `wildcard 完全一致判定 (${url}) は ${shouldMatch} であるべき`
+    );
+    assertEqual(
+      config.findMatchingPage(regexParsed.pages, url) !== null,
+      shouldMatch,
+      `regex 完全一致判定 (${url}) は ${shouldMatch} であるべき`
+    );
+  }
+
+  // 旧設定移行: 元 URL のハッシュは除いてエスケープし、(?:[?#].*)? を付けずに regex 出力する
+  const migrated = config.migrateLegacyConfigs([
+    {
+      key: "yamlConfig:https://example.com/docs/page#old-section",
+      url: "https://example.com/docs/page#old-section",
+      yaml: 'rules:\n  - selector: "button"\n',
+    },
+    {
+      key: "yamlConfig",
+      url: null,
+      yaml: 'rules:\n  - selector: "a"\n',
+    },
+  ]);
+
+  const rawDoc = jsyaml.load(migrated.yamlText);
+  assertEqual(
+    rawDoc.pages[0].url_pattern_type,
+    "regex",
+    "移行URL固有ページは url_pattern_type: 'regex' であるべき"
+  );
+  assertEqual(
+    rawDoc.pages[0].url_pattern,
+    "https://example\\.com/docs/page",
+    "移行URL固有ページはハッシュ除外・エスケープ済みで追加の (?:[?#].*)? を持たないべき"
+  );
+  assertEqual(rawDoc.pages[1].url_pattern_type, "regex", "移行共通ページは regex であるべき");
+  assertEqual(rawDoc.pages[1].url_pattern, ".*", "移行共通ページは '.*' であるべき");
+
+  const migratedParsed = config.parseAndValidateConfig(migrated.yamlText);
+  assertEqual(
+    config.findMatchingPage(migratedParsed.pages, "https://example.com/docs/page")?.name,
+    "移行: https://example.com/docs/page#old-section",
+    "ハッシュなし URL に一致するべき"
+  );
+  assertEqual(
+    config.findMatchingPage(migratedParsed.pages, "https://example.com/docs/page#new-section")?.name,
+    "移行: https://example.com/docs/page#old-section",
+    "別ハッシュの URL にも一致し元ハッシュを要求しないべき"
+  );
+  assertEqual(
+    config.findMatchingPage(migratedParsed.pages, "https://example.com/docs/page?q=1")?.name,
+    "移行された共通設定",
+    "別クエリの URL は URL固有ページに一致せず共通ページへフォールバックするべき"
+  );
 });
 
 test("config: resolveSelectedRuleset は保存名一致を優先し未記録・削除時は先頭へフォールバックする", () => {
@@ -1184,7 +2043,7 @@ const MULTI_PAGE_YAML = [
   'version: "1.0"',
   "pages:",
   '  - name: "area定義一覧ページ"',
-  '    url_pattern: "http://.*/area"',
+  '    url_pattern: "http://*/area*"',
   "    startNumber: 5",
   '    numberingMode: "perRule"',
   "    rounded: true",
@@ -1201,7 +2060,7 @@ const MULTI_PAGE_YAML = [
   '            color: "#00AA99"',
   '            prefix: "手順-"',
   '  - name: "設定ページ"',
-  '    url_pattern: "http://.*/settings"',
+  '    url_pattern: "http://*/settings"',
   "    rulesets:",
   '      - name: "設定項目"',
   "        rules:",
@@ -1411,7 +2270,7 @@ test("sidepanel: YAML編集は200msデバウンスで単一キーへ保存され
     'version: "1.0"',
     "pages:",
     '  - name: "更新後area"',
-    '    url_pattern: "http://.*/area"',
+    '    url_pattern: "http://*/area"',
     "    rulesets:",
     '      - name: "結果説明"',
     "        rules:",
@@ -1447,7 +2306,7 @@ test("sidepanel: ドロップダウン変更で選択保存と即座の描画適
     'version: "1.0"',
     "pages:",
     '  - name: "area一覧"',
-    '    url_pattern: "http://.*/area"',
+    '    url_pattern: "http://*/area"',
     "    rulesets:",
     '      - name: "警告ありセット"',
     "        rules:",
@@ -1780,13 +2639,20 @@ test("config: migrateLegacyConfigs が旧 yamlConfig と yamlConfig:* を新形�
   const parsed = config.parseAndValidateConfig(migrated.yamlText);
   assertEqual(parsed.pages.length, 2, "新形式に2ページが生成されるべき");
 
-  const matchedSpecific = config.findMatchingPage(parsed.pages, "https://example.com/area?page=2#top");
+  const matchedSpecific = config.findMatchingPage(parsed.pages, "https://example.com/area#top");
   assertEqual(
     matchedSpecific && matchedSpecific.name,
     "移行: https://example.com/area",
-    "URL固有ページがクエリ・ハッシュ付きURLにも先頭優先で一致するべき"
+    "URL固有ページがハッシュ付きURLにも先頭優先で一致するべき"
   );
   assertEqual(matchedSpecific.rulesets[0].rules[0].text, "固定", "text が引き継がれるべき");
+
+  const matchedQueryFallback = config.findMatchingPage(parsed.pages, "https://example.com/area?page=2#top");
+  assertEqual(
+    matchedQueryFallback && matchedQueryFallback.name,
+    "移行された共通設定",
+    "別クエリ付きURLはURL固有ページに一致せず末尾の共通設定ページに一致するべき"
+  );
 
   const matchedCommon = config.findMatchingPage(parsed.pages, "https://other.example.com/");
   assertEqual(
@@ -3164,7 +4030,7 @@ test("sidepanel: 警告表示とエラー表示は独立しており警告表示
     'version: "1.0"',
     "pages:",
     '  - name: "area一覧"',
-    '    url_pattern: "http://.*/area"',
+    '    url_pattern: "http://*/area"',
     "    rulesets:",
     '      - name: "警告あり"',
     "        rules:",
@@ -3980,7 +4846,7 @@ test("multi-window: ドロップダウン切替で別パネルの保存完了済
     'version: "1.0"',
     "pages:",
     '  - name: "Bが更新したページ"',
-    '    url_pattern: "http://.*/area"',
+    '    url_pattern: "http://*/area"',
     "    rulesets:",
     '      - name: "新ルールのみ"',
     "        rules:",
@@ -4384,7 +5250,7 @@ test("sidepanel: デバウンス未保存のYAML編集直後にタブ切替す�
     'version: "1.0"',
     "pages:",
     '  - name: "area定義一覧ページ"',
-    '    url_pattern: "http://.*/area"',
+    '    url_pattern: "http://*/area"',
     "    rulesets:",
     '      - name: "画面構成説明"',
     "        rules:",
@@ -4474,6 +5340,7 @@ test("sidepanel: ルールセット切替のタブ検索遅延中に同名ルー
     'version: "1.0"',
     "pages:",
     '  - name: "area1"',
+    '    url_pattern_type: "regex"',
     '    url_pattern: "http://.*/area1$"',
     "    rulesets:",
     '      - name: "画面構成説明"',
@@ -4483,6 +5350,7 @@ test("sidepanel: ルールセット切替のタブ検索遅延中に同名ルー
     "        rules:",
     '          - selector: "button"',
     '  - name: "area2"',
+    '    url_pattern_type: "regex"',
     '    url_pattern: "http://.*/area2$"',
     "    rulesets:",
     '      - name: "画面構成説明"',
@@ -4644,6 +5512,7 @@ test("sidepanel: ルールセット切替のtabs.queryがonActivatedより先に
     'version: "1.0"',
     "pages:",
     '  - name: "area1"',
+    '    url_pattern_type: "regex"',
     '    url_pattern: "http://.*/area1$"',
     "    rulesets:",
     '      - name: "画面構成説明"',
@@ -4653,6 +5522,7 @@ test("sidepanel: ルールセット切替のtabs.queryがonActivatedより先に
     "        rules:",
     '          - selector: "button"',
     '  - name: "area2"',
+    '    url_pattern_type: "regex"',
     '    url_pattern: "http://.*/area2$"',
     "    rulesets:",
     '      - name: "画面構成説明"',
@@ -5320,7 +6190,7 @@ test("multi-window: YAMLが一致していても保存後・送信直前に別�
     'version: "1.0"',
     "pages:",
     '  - name: "area定義一覧ページ"',
-    '    url_pattern: "http://.*/area"',
+    '    url_pattern: "http://*/area"',
     "    rulesets:",
     '      - name: "画面構成説明"',
     "        rules:",
@@ -5332,7 +6202,7 @@ test("multi-window: YAMLが一致していても保存後・送信直前に別�
     "        rules:",
     '          - selector: "h1"',
     '  - name: "設定ページ"',
-    '    url_pattern: "http://.*/settings"',
+    '    url_pattern: "http://*/settings"',
     "    rulesets:",
     '      - name: "設定項目"',
     "        rules:",
@@ -6421,12 +7291,14 @@ test("config/sidepanel: 既存catch-allページ(url_pattern: '.*')がある状�
     'version: "1.0"',
     "pages:",
     '  - name: "管理画面"',
+    '    url_pattern_type: "regex"',
     '    url_pattern: "https://example\\\\.com/admin"',
     "    rulesets:",
     '      - name: "管理ルール"',
     "        rules:",
     '          - selector: ".admin"',
     '  - name: "既存共通設定"',
+    '    url_pattern_type: "regex"',
     '    url_pattern: ".*"',
     "    startNumber: 10",
     '    numberingMode: "global"',
@@ -6660,7 +7532,7 @@ test("background/fallback: STORAGE_RESET_DEFAULT と STORAGE_DISMISS_LEGACY で�
     ["スキーマ不正", 'version: "2.0"\npages: []'],
     [
       "不正な正規表現",
-      'version: "1.0"\npages:\n  - name: "p"\n    url_pattern: "["\n    rulesets:\n      - name: "r"\n        rules:\n          - selector: "a"',
+      'version: "1.0"\npages:\n  - name: "p"\n    url_pattern_type: "regex"\n    url_pattern: "["\n    rulesets:\n      - name: "r"\n        rules:\n          - selector: "a"',
     ],
   ];
 
@@ -7959,6 +8831,281 @@ for (const [label, invalidValue] of [
   });
 }
 
+test("content: fontSize accepts null/default and safe integers and rejects invalid values", () => {
+  const validOptionsList = [
+    ["未指定", undefined],
+    ["null", { fontSize: null }],
+    ["1", { fontSize: 1 }],
+    ["256", { fontSize: 256 }],
+    ["MAX_SAFE_INTEGER", { fontSize: Number.MAX_SAFE_INTEGER }],
+  ];
+  for (const [label, opts] of validOptionsList) {
+    const elements = [new MockElement("a", { id: "a1", selectors: ["a"] })];
+    const { engine, document } = createContentEnv(elements);
+    const res =
+      opts === undefined
+        ? engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }])
+        : engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], opts);
+    assertEqual(res.ok, true, `有効な fontSize (${label}) は ok: true であるべき`);
+    assertEqual(res.count, 1, `有効な fontSize (${label}) は 1 件描画されるべき`);
+    assertEqual(
+      document.getElementById("__webpage-annotator-overlay-root") !== null,
+      true,
+      `有効な fontSize (${label}) はオーバーレイを生成するべき`
+    );
+  }
+
+  const invalidValues = [
+    ["文字列 '14'", "14"],
+    ["文字列 '14px'", "14px"],
+    ["0", 0],
+    ["負数 -1", -1],
+    ["小数 12.5", 12.5],
+    ["真偽値 true", true],
+    ["配列", []],
+    ["オブジェクト", {}],
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+    ["-Infinity", -Infinity],
+    ["MAX_SAFE_INTEGER + 1", Number.MAX_SAFE_INTEGER + 1],
+  ];
+  for (const [label, invalidFontSize] of invalidValues) {
+    const elements = [new MockElement("a", { id: "a1", selectors: ["a"] })];
+    const { engine, document, dispatchMessage } = createContentEnv(elements);
+    let createElCalls = 0;
+    const origCreateElement = document.createElement;
+    document.createElement = (tag) => {
+      createElCalls += 1;
+      return origCreateElement(tag);
+    };
+
+    const res = engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], {
+      fontSize: invalidFontSize,
+    });
+    assertEqual(res.ok, false, `不正な fontSize (${label}) は ok: false であるべき`);
+    assertEqual(
+      res.error,
+      "'fontSize' は 1 以上の安全な整数で指定してください。",
+      `不正な fontSize (${label}) は期待するエラーメッセージを返すべき`
+    );
+    assertEqual(
+      document.getElementById("__webpage-annotator-overlay-root"),
+      null,
+      `不正な fontSize (${label}) ではオーバーレイが生成されないべき`
+    );
+    assertEqual(
+      createElCalls,
+      0,
+      `不正な fontSize (${label}) では createAnnotationElements / overlay 生成が走らないべき`
+    );
+
+    const msgRes = dispatchMessage({
+      type: "APPLY_ANNOTATIONS",
+      rules: [{ selector: "a", color: "#FF3B30", padding: 0 }],
+      fontSize: invalidFontSize,
+    });
+    assertEqual(msgRes.ok, false, `APPLY_ANNOTATIONS 経由の不正 fontSize (${label}) も ok: false であるべき`);
+    assertEqual(
+      document.getElementById("__webpage-annotator-overlay-root"),
+      null,
+      `APPLY_ANNOTATIONS 経由の不正 fontSize (${label}) でもオーバーレイが生成されないべき`
+    );
+    assertEqual(
+      createElCalls,
+      0,
+      `APPLY_ANNOTATIONS 経由の不正 fontSize (${label}) でも要素生成が走らないべき`
+    );
+  }
+});
+
+test("content: badge CSS uses scaled effective fontSize and preserves 11px defaults", () => {
+  const cases = [
+    { label: "未指定", options: undefined, effective: 11, height: 18, paddingX: 5, expectWarning: false },
+    { label: "1", options: { fontSize: 1 }, effective: 1, height: 2, paddingX: 0, expectWarning: false },
+    { label: "11", options: { fontSize: 11 }, effective: 11, height: 18, paddingX: 5, expectWarning: false },
+    { label: "22", options: { fontSize: 22 }, effective: 22, height: 36, paddingX: 10, expectWarning: false },
+    { label: "256", options: { fontSize: 256 }, effective: 256, height: 419, paddingX: 116, expectWarning: false },
+    { label: "257", options: { fontSize: 257 }, effective: 256, height: 419, paddingX: 116, expectWarning: true },
+    { label: "1000", options: { fontSize: 1000 }, effective: 256, height: 419, paddingX: 116, expectWarning: true },
+    {
+      label: "MAX_SAFE_INTEGER",
+      options: { fontSize: Number.MAX_SAFE_INTEGER },
+      effective: 256,
+      height: 419,
+      paddingX: 116,
+      expectWarning: true,
+    },
+  ];
+
+  for (const tc of cases) {
+    const elements = [
+      new MockElement("a", { id: "a1", selectors: ["a"], rect: { left: 20, top: 450, width: 100, height: 24 } }),
+      new MockElement("a", { id: "a2", selectors: ["a"], rect: { left: 20, top: 500, width: 100, height: 24 } }),
+    ];
+    const { engine, document } = createContentEnv(elements, { innerHeight: 1000 });
+    const res =
+      tc.options === undefined
+        ? engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }])
+        : engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], tc.options);
+
+    assertEqual(res.ok, true, `fontSize=${tc.label} は ok: true であるべき`);
+    assertEqual(res.count, 2, `fontSize=${tc.label} は 2 件描画されるべき`);
+    assertEqual(
+      res.warnings.length,
+      tc.expectWarning ? 1 : 0,
+      `fontSize=${tc.label} の警告件数は ${tc.expectWarning ? 1 : 0} 件（要素数に依らず最大1件）であるべき`
+    );
+    if (tc.expectWarning) {
+      assertEqual(
+        res.warnings[0].includes("256px"),
+        true,
+        `fontSize=${tc.label} の警告には実効上限 256px が含まれるべき`
+      );
+    }
+
+    const container = document.getElementById("__webpage-annotator-overlay-root");
+    const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+    assertEqual(badges.length, 2, `fontSize=${tc.label} はバッジ 2 件を生成するべき`);
+    for (const badge of badges) {
+      assertEqual(badge.style.fontSize, `${tc.effective}px`, `fontSize=${tc.label} の badge.style.fontSize`);
+      assertEqual(badge.style.height, `${tc.height}px`, `fontSize=${tc.label} の badge.style.height`);
+      assertEqual(badge.style.minWidth, `${tc.height}px`, `fontSize=${tc.label} の badge.style.minWidth`);
+      assertEqual(badge.style.padding, `0 ${tc.paddingX}px`, `fontSize=${tc.label} の badge.style.padding`);
+      assertEqual(
+        badge.style.cssText.includes(`font-size: ${tc.effective}px`),
+        true,
+        `fontSize=${tc.label} の cssText に font-size が含まれるべき`
+      );
+      assertEqual(
+        badge.style.cssText.includes(`height: ${tc.height}px`),
+        true,
+        `fontSize=${tc.label} の cssText に height が含まれるべき`
+      );
+      assertEqual(
+        badge.style.cssText.includes(`min-width: ${tc.height}px`),
+        true,
+        `fontSize=${tc.label} の cssText に min-width が含まれるべき`
+      );
+      assertEqual(
+        badge.style.cssText.includes(`padding: 0 ${tc.paddingX}px`),
+        true,
+        `fontSize=${tc.label} の cssText に padding が含まれるべき`
+      );
+    }
+  }
+
+  // マッチ0件でも256超のクランプ警告は1件返る
+  const emptyEnv = createContentEnv([]);
+  const emptyRes = emptyEnv.engine.applyAnnotations([{ selector: "a", color: "#FF3B30", padding: 0 }], {
+    fontSize: 300,
+  });
+  assertEqual(emptyRes.ok, true, "マッチ0件でも ok: true であるべき");
+  assertEqual(emptyRes.count, 0, "マッチ0件の count は 0 であるべき");
+  assertEqual(emptyRes.warnings.length, 1, "マッチ0件でも 256px クランプ警告が 1 件返るべき");
+});
+
+test("content: font-aware badge placement remains visible at viewport boundaries", () => {
+  // fontSize: 22 -> badgeHeight = Math.round(22 * 18 / 11) = 36
+  const badgeHeight = 36;
+  const shortEl = new MockElement("a", {
+    id: "short",
+    selectors: ["a"],
+    rect: { left: 20, top: badgeHeight, width: 100, height: 24 },
+  });
+  const tallEl = new MockElement("div", {
+    id: "tall",
+    selectors: ["div"],
+    rect: { left: 20, top: 100, width: 100, height: 200 },
+  });
+  const { engine, document, window: mockWindow } = createContentEnv([shortEl, tallEl], {
+    innerHeight: 800,
+  });
+
+  const res = engine.applyAnnotations(
+    [
+      { selector: "a", color: "#FF3B30", padding: 0 },
+      { selector: "div", color: "#007AFF", padding: 0 },
+    ],
+    { fontSize: 22 }
+  );
+  assertEqual(res.ok, true, "ok は true であるべき");
+
+  const container = document.getElementById("__webpage-annotator-overlay-root");
+  const [shortBadge, tallBadge] = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+
+  // 1) boxTop === badgeHeight は outside
+  assertEqual(shortBadge.dataset.placement, "outside", "boxTop === badgeHeight は outside であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "outside 時は表示されるべき");
+
+  // 2) boxTop === badgeHeight - 1 は inside
+  shortEl._rect = { left: 20, top: badgeHeight - 1, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "boxTop === badgeHeight - 1 は inside であるべき");
+  assertEqual(shortBadge.style.top, "0px", "boxTop >= 0 の inside 時は top: 0px であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "boxTop === badgeHeight - 1 は表示されるべき");
+
+  // 3) boxTop === 0 は inside かつ表示
+  shortEl._rect = { left: 20, top: 0, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "boxTop === 0 は inside であるべき");
+  assertEqual(shortBadge.style.top, "0px", "boxTop === 0 の inside 時は top: 0px であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "boxTop === 0 は表示されるべき");
+
+  // 4) boxTop === -1 で viewport 交差部 [0, 23] に badgeHeight=36 が収まらない場合は非表示
+  shortEl._rect = { left: 20, top: -1, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "boxTop === -1 は inside 扱いであるべき");
+  assertEqual(
+    shortBadge.style.display,
+    "none",
+    "boxTop === -1 で viewport 交差部にバッジが収まらない場合は非表示であるべき"
+  );
+
+  // 5) 完全に viewport 外（上側）へ出た場合も非表示
+  shortEl._rect = { left: 20, top: -100, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.style.display, "none", "完全に viewport 外の box はバッジ非表示であるべき");
+
+  // 6) 正位置（inside / outside）へ戻ると再表示される
+  shortEl._rect = { left: 20, top: 10, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "inside", "正位置(10)復帰時は inside であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "正位置(10)復帰時は再表示されるべき");
+  assertEqual(shortBadge.style.top, "0px", "正位置(10)復帰時は top: 0px であるべき");
+
+  shortEl._rect = { left: 20, top: badgeHeight + 10, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.dataset.placement, "outside", "十分な下方位置復帰時は outside であるべき");
+  assertEqual(shortBadge.style.display, "inline-flex", "outside 復帰時も再表示されるべき");
+
+  // 7) 背の高い box が上端をはみ出しても交差部に収まれば相対 top で viewport 内に維持される
+  tallEl._rect = { left: 20, top: -20, width: 100, height: 200 };
+  engine.updateAllPositions();
+  assertEqual(tallBadge.dataset.placement, "inside", "上端超過の tall box は inside であるべき");
+  assertEqual(tallBadge.style.top, "18px", "上端 -20 (border 2px) 時は viewport 上端へ合わせる相対 top 18px であるべき");
+  assertEqual(tallBadge.style.display, "inline-flex", "交差部 [0, 180] に収まるため表示されるべき");
+
+  // 8) さらにスクロールして交差部 [0, 30] < badgeHeight(36) になったら非表示、戻ると再表示
+  tallEl._rect = { left: 20, top: -170, width: 100, height: 200 };
+  engine.updateAllPositions();
+  assertEqual(tallBadge.style.display, "none", "交差部に収まらなくなったら非表示であるべき");
+
+  tallEl._rect = { left: 20, top: 50, width: 100, height: 200 };
+  engine.updateAllPositions();
+  assertEqual(tallBadge.dataset.placement, "outside", "正位置へ戻ると outside になるべき");
+  assertEqual(tallBadge.style.display, "inline-flex", "正位置へ戻ると再表示されるべき");
+
+  // 9) viewport 自体がバッジ高さより小さい inside ケースは非表示、拡大すると再表示
+  mockWindow.innerHeight = 30;
+  shortEl._rect = { left: 20, top: 0, width: 100, height: 24 };
+  engine.updateAllPositions();
+  assertEqual(shortBadge.style.display, "none", "viewport 内にバッジが収まらない場合は非表示であるべき");
+
+  mockWindow.innerHeight = 800;
+  engine.updateAllPositions();
+  assertEqual(shortBadge.style.display, "inline-flex", "viewport 復帰後は再表示されるべき");
+});
+
 // --- 結合テスト: sidepanel.js -> content.js ---
 
 test("integration: 描画適用とドロップダウン切替で既存オーバーレイをクリアして別ルールセットへ切り替える", () => {
@@ -7990,7 +9137,7 @@ test("integration: 描画適用とドロップダウン切替で既存オーバ�
     'version: "1.0"',
     "pages:",
     '  - name: "area定義一覧ページ"',
-    '    url_pattern: "http://.*/area"',
+    '    url_pattern: "http://*/area"',
     "    startNumber: 5",
     '    numberingMode: "perRule"',
     "    rounded: true",
@@ -8117,7 +9264,7 @@ test("integration: ルール別の text 指定と suffix が page / ruleset 継�
     'version: "1.0"',
     "pages:",
     '  - name: "フォーム"',
-    '    url_pattern: "/form"',
+    '    url_pattern: "https://example.com/form"',
     "    startNumber: 1",
     '    numberingMode: "global"',
     "    rulesets:",
@@ -8158,6 +9305,1461 @@ test("integration: ルール別の text 指定と suffix が page / ruleset 継�
     expectedLabels,
     "box 属性も期待するラベルと一致するべき"
   );
+});
+
+test("integration: sidepanel sends inherited and overridden fontSize", () => {
+  const elements = [
+    new MockElement("a", { id: "a1", selectors: ["a"] }),
+    new MockElement("button", { id: "b1", selectors: ["button"] }),
+  ];
+  const contentEnv = createContentEnv(elements);
+  const sentMessages = [];
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "文字サイズページ"',
+    '    url_pattern: "https://example.com/font"',
+    "    fontSize: 16",
+    "    rulesets:",
+    '      - name: "継承ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "null継承ルールセット"',
+    "        fontSize: null",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "上書きルールセット"',
+    "        fontSize: 28",
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => contentEnv.dispatchMessage(message),
+    {
+      tabUrl: "https://example.com/font",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "1回目の描画適用でメッセージが送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 16, "page の fontSize: 16 がペイロードへ渡されるべき");
+
+  sidepanelEnv.elements["ruleset-select"].value = "null継承ルールセット";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 2, "null継承ルールセット切替でメッセージが送信されるべき");
+  assertEqual(sentMessages[1].message.fontSize, 16, "ruleset fontSize: null は親 page の 16 をペイロードへ渡すべき");
+
+  sidepanelEnv.elements["ruleset-select"].value = "上書きルールセット";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 3, "上書きルールセット切替でメッセージが送信されるべき");
+  assertEqual(sentMessages[2].message.fontSize, 28, "ruleset の fontSize: 28 がペイロードへ渡されるべき");
+
+  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
+  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+  assertEqual(badges[0].style.fontSize, "28px", "上書きされた fontSize: 28 が実際のバッジへ反映されるべき");
+});
+
+test("integration: fontSize > 256 saves YAML, clamps badge to 256px, and shows content warning in sidepanel", () => {
+  const elements = [
+    new MockElement("a", {
+      id: "a1",
+      selectors: ["a"],
+      rect: { left: 20, top: 500, width: 100, height: 24 },
+    }),
+  ];
+  const contentEnv = createContentEnv(elements, { innerHeight: 1000 });
+  const sentMessages = [];
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "上限テスト"',
+    '    url_pattern: "https://example.com/cap"',
+    "    fontSize: 300",
+    "    rulesets:",
+    '      - name: "超大型バッジ"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => contentEnv.dispatchMessage(message),
+    {
+      tabUrl: "https://example.com/cap",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "APPLY_ANNOTATIONS が1回送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 300, "設定値 300 がそのまま送信されるべき");
+  assertEqual(
+    sidepanelEnv.storageData.annotationsYaml,
+    yamlText,
+    "256超の fontSize でも YAML がそのまま保存されるべき"
+  );
+
+  const container = contentEnv.document.getElementById("__webpage-annotator-overlay-root");
+  const badges = container.querySelectorAllByAttr("data-webpage-annotator-badge");
+  assertEqual(badges.length, 1, "バッジが描画されるべき");
+  assertEqual(badges[0].style.fontSize, "256px", "実効フォントサイズは 256px へクランプされるべき");
+  assertEqual(badges[0].style.height, "419px", "高さは実効 256px から算出されるべき");
+  assertEqual(badges[0].style.minWidth, "419px", "最小幅は実効 256px から算出されるべき");
+  assertEqual(badges[0].style.padding, "0 116px", "左右余白は実効 256px から算出されるべき");
+
+  assertEqual(
+    sidepanelEnv.elements["warning-message"].textContent.includes("256px"),
+    true,
+    "サイドパネルの警告領域に実効 256px クランプ警告が表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "エラー領域は空であるべき"
+  );
+});
+
+test("sidepanel: displays content fontSize cap warning without treating it as error", () => {
+  const sentMessages = [];
+  const capWarning = "'fontSize' (300) が実効上限 (256px) を超えているため、実効 256px で描画しました。";
+  const yamlText = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "巨大フォントページ"',
+    '    url_pattern: "https://example.com/large-font"',
+    "    rulesets:",
+    '      - name: "クランプ確認"',
+    "        fontSize: 300",
+    "        rules:",
+    '          - selector: "a"',
+    '      - name: "ルール警告併用"',
+    "        fontSize: 300",
+    "        rules:",
+    '          - selector: "a"',
+    '            color: "not-a-color"',
+  ].join("\n");
+
+  const sidepanelEnv = createSidepanelEnv(
+    jsyaml,
+    sentMessages,
+    (_tabId, message) => {
+      if (message.type === "APPLY_ANNOTATIONS") {
+        return { ok: true, count: 1, warnings: [capWarning] };
+      }
+      return { ok: true };
+    },
+    {
+      tabUrl: "https://example.com/large-font",
+      storageData: { annotationsYaml: yamlText },
+    }
+  );
+  flushMicrotasks();
+
+  sidepanelEnv.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(sentMessages.length, 1, "APPLY_ANNOTATIONS が1回送信されるべき");
+  assertEqual(sentMessages[0].message.fontSize, 300, "256超の入力値 300 がそのまま送信されるべき");
+  assertEqual(
+    sidepanelEnv.storageData.annotationsYaml,
+    yamlText,
+    "256超の fontSize を含む YAML がブロックされず保存されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["warning-message"].textContent,
+    capWarning,
+    "content の 256px クランプ警告が warning 領域に表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["status-message"].textContent,
+    "クランプ確認 を適用しました（1 件の要素にオーバーレイを描画）。",
+    "警告があっても適用成功ステータスが表示されるべき"
+  );
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "クランプ警告はエラー領域へ表示されないべき"
+  );
+
+  // ruleset.warnings と content response.warnings が重複なく1回だけ結合されること
+  sidepanelEnv.elements["ruleset-select"].value = "ルール警告併用";
+  sidepanelEnv.elements["ruleset-select"].dispatchEvent("change");
+  flushMicrotasks();
+
+  const warningLines = sidepanelEnv.elements["warning-message"].textContent.split("\n");
+  assertEqual(warningLines.length, 2, "ruleset.warnings と content warning が1回ずつ結合されるべき");
+  assertEqual(
+    warningLines[0].includes("不正な色"),
+    true,
+    "1件目は ruleset 側の色警告であるべき"
+  );
+  assertEqual(warningLines[1], capWarning, "2件目は content 側のクランプ警告であるべき");
+  assertEqual(
+    sidepanelEnv.elements["error-message"].textContent,
+    "",
+    "警告併用時もエラー領域は空であるべき"
+  );
+});
+
+const loadEditorBundleInSandbox = () => {
+  const bundleSource = readTextFile("lib/sidepanel-editor.bundle.js");
+  const mockWin = {};
+  const mockDoc = { documentElement: { style: {} } };
+  const mockNav = { userAgent: "Mozilla/5.0 Chrome/120.0.0.0", platform: "Linux" };
+  const fn = new Function("window", "self", "document", "navigator", bundleSource);
+  fn(mockWin, mockWin, mockDoc, mockNav);
+  return {
+    bundleSource,
+    api: mockWin.__webpageAnnotatorEditor,
+  };
+};
+
+test("editor: lib/sidepanel-editor.bundle.js と sidepanel.html が MV3 CSP に準拠しローカルバンドル構成である", () => {
+  const bundleSource = readTextFile("lib/sidepanel-editor.bundle.js");
+  assertEqual(bundleSource.length > 0, true, "バンドルが空でないべき");
+  assertEqual(/\beval\s*\(/.test(bundleSource), false, "バンドルに eval() を含まないべき");
+  assertEqual(
+    /\bnew\s+Function\s*\(/.test(bundleSource),
+    false,
+    "バンドルに new Function() を含まないべき"
+  );
+
+  const html = readTextFile("sidepanel.html");
+  assertEqual(
+    html.includes('<div id="yaml-editor"'),
+    true,
+    "sidepanel.html に CodeMirror 用コンテナ #yaml-editor が存在するべき"
+  );
+  assertEqual(
+    html.includes('<script src="lib/sidepanel-editor.bundle.js"></script>'),
+    true,
+    "sidepanel.html がローカルの lib/sidepanel-editor.bundle.js を読み込むべき"
+  );
+  const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assertEqual(scriptTags.length > 0, true, "sidepanel.html に script タグが存在するべき");
+  for (const [, attrs, body] of scriptTags) {
+    assertEqual(
+      body.trim(),
+      "",
+      `sidepanel.html にインラインスクリプトを含まないべき (attrs=${attrs})`
+    );
+    const srcMatch = attrs.match(/\bsrc=["']([^"']+)["']/i);
+    assertEqual(Boolean(srcMatch), true, "全 script タグが src 属性を持つべき");
+    assertEqual(
+      /^https?:\/\//i.test(srcMatch[1]),
+      false,
+      `外部 CDN スクリプトを読み込まないべき: ${srcMatch[1]}`
+    );
+  }
+});
+
+test("editor: CodeMirror バンドルが YAML 構文解析・スカラー分類・行番号・テーマ切替・2スペースインデントを構成できる", () => {
+  const { api } = loadEditorBundleInSandbox();
+  assertEqual(typeof api.createYamlEditorAdapter, "function", "createYamlEditorAdapter が公開されるべき");
+  assertEqual(typeof api.classifyYamlScalar, "function", "classifyYamlScalar が公開されるべき");
+
+  assertEqual(api.classifyYamlScalar("true"), "bool", "true は bool として分類されるべき");
+  assertEqual(api.classifyYamlScalar("false"), "bool", "false は bool として分類されるべき");
+  assertEqual(api.classifyYamlScalar("null"), "null", "null は null として分類されるべき");
+  assertEqual(api.classifyYamlScalar("~"), "null", "~ は null として分類されるべき");
+  assertEqual(api.classifyYamlScalar("42"), "number", "整数は number として分類されるべき");
+  assertEqual(api.classifyYamlScalar("-3.14"), "number", "小数は number として分類されるべき");
+  assertEqual(api.classifyYamlScalar("0x10"), "number", "16進数は number として分類されるべき");
+  assertEqual(api.classifyYamlScalar("#FF3B30"), null, "通常文字列は null 分類であるべき");
+
+  const { EditorState, Compartment, EditorView, indentUnit, syntaxTree } = api._internals;
+  const readOnlyCompartment = new Compartment();
+  const themeCompartment = new Compartment();
+  const { baseExtensions, getThemeExtension } = api.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment,
+    themeCompartment,
+    onApplyShortcut: () => true,
+    onDocChanged: () => {},
+  });
+
+  const sampleYaml = [
+    '# comment line',
+    'version: "1.0"',
+    'pages:',
+    '  - name: "demo"',
+    '    rounded: true',
+    '    fontSize: 14',
+    '    text: null',
+  ].join("\n");
+
+  const lightState = EditorState.create({
+    doc: sampleYaml,
+    extensions: baseExtensions,
+  });
+
+  assertEqual(lightState.facet(indentUnit), "  ", "インデント単位はスペース2文字であるべき");
+  assertEqual(lightState.tabSize, 2, "tabSize は 2 であるべき");
+  assertEqual(lightState.facet(EditorView.darkTheme), false, "ライトテーマ初期化時は darkTheme が false であるべき");
+
+  const nodeNames = new Set();
+  syntaxTree(lightState).iterate({
+    enter: (node) => {
+      nodeNames.add(node.name);
+    },
+  });
+  assertEqual(nodeNames.has("Comment"), true, "YAML コメントが解析されるべき");
+  assertEqual(nodeNames.has("Key"), true, "YAML キーが解析されるべき");
+  assertEqual(nodeNames.has("QuotedLiteral"), true, "YAML 文字列が解析されるべき");
+  assertEqual(nodeNames.has("Literal"), true, "YAML スカラーリテラルが解析されるべき");
+  assertEqual(nodeNames.has("BlockSequence"), true, "YAML リスト構造が解析されるべき");
+
+  // ダークテーマへ切り替え
+  const darkState = lightState.update({
+    effects: themeCompartment.reconfigure(getThemeExtension(true)),
+  }).state;
+  assertEqual(darkState.facet(EditorView.darkTheme), true, "ダークテーマ切替後は darkTheme が true になるべき");
+});
+
+test("editor: CodeMirror バンドルで Tab / Shift+Tab（単一行・複数行）・Enter オートインデント・Ctrl/Cmd+Enter が動作し readOnly 時は編集を抑止する", () => {
+  const { api } = loadEditorBundleInSandbox();
+  const {
+    EditorState,
+    Compartment,
+    EditorView,
+    keymap,
+    indentMore,
+    indentLess,
+    insertNewlineAndIndent,
+  } = api._internals;
+
+  const readOnlyCompartment = new Compartment();
+  const themeCompartment = new Compartment();
+  let applyShortcutCount = 0;
+
+  const { baseExtensions } = api.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment,
+    themeCompartment,
+    onApplyShortcut: () => {
+      applyShortcutCount += 1;
+      return true;
+    },
+    onDocChanged: () => {},
+  });
+
+  const runCommand = (doc, anchor, head, command, { readOnly = false } = {}) => {
+    let state = EditorState.create({
+      doc,
+      selection: { anchor, head },
+      extensions: baseExtensions,
+    });
+    if (readOnly) {
+      state = state.update({
+        effects: readOnlyCompartment.reconfigure([
+          EditorState.readOnly.of(true),
+          EditorView.editable.of(false),
+        ]),
+      }).state;
+    }
+    const handled = command({
+      state,
+      dispatch: (tr) => {
+        state = tr.state;
+      },
+    });
+    return { handled, doc: state.doc.toString(), state };
+  };
+
+  // 単一行 Tab / Shift+Tab
+  const singleTab = runCommand("pages:\n  - name: a", 9, 9, indentMore);
+  assertEqual(singleTab.handled, true, "単一行 Tab でインデントが実行されるべき");
+  assertEqual(singleTab.doc, "pages:\n    - name: a", "単一行 Tab でスペース2文字インデントされるべき");
+
+  const singleShiftTab = runCommand("pages:\n    - name: a", 11, 11, indentLess);
+  assertEqual(singleShiftTab.handled, true, "単一行 Shift+Tab でアンインデントが実行されるべき");
+  assertEqual(singleShiftTab.doc, "pages:\n  - name: a", "単一行 Shift+Tab でスペース2文字解除されるべき");
+
+  // 複数行選択 Tab / Shift+Tab
+  const multiTab = runCommand("foo: 1\nbar: 2\nbaz: 3", 0, 13, indentMore);
+  assertEqual(multiTab.doc, "  foo: 1\n  bar: 2\nbaz: 3", "複数行選択 Tab で選択行が一括インデントされるべき");
+
+  const multiShiftTab = runCommand("  foo: 1\n  bar: 2\nbaz: 3", 0, 17, indentLess);
+  assertEqual(multiShiftTab.doc, "foo: 1\nbar: 2\nbaz: 3", "複数行選択 Shift+Tab で選択行が一括アンインデントされるべき");
+
+  // Enter オートインデント
+  const enterSource = 'pages:\n  - name: "a"\n    rules:';
+  const enterResult = runCommand(enterSource, enterSource.length, enterSource.length, insertNewlineAndIndent);
+  assertEqual(
+    enterResult.doc,
+    'pages:\n  - name: "a"\n    rules:\n    ',
+    "Enter 改行時に現在行のインデントが維持されるべき"
+  );
+
+  // readOnly 時は Tab / Shift+Tab 編集が抑止される
+  const roTab = runCommand("foo: 1", 0, 0, indentMore, { readOnly: true });
+  assertEqual(roTab.handled, false, "readOnly 時は indentMore が false を返すべき");
+  assertEqual(roTab.doc, "foo: 1", "readOnly 時はドキュメントが変化しないべき");
+
+  // Mod-Enter / Ctrl-Enter キーバインドが最高優先で登録され onApplyShortcut を発火する
+  const bindings = singleTab.state.facet(keymap).flat();
+  const modEnterBinding = bindings.find((b) => b && b.key === "Mod-Enter");
+  const ctrlEnterBinding = bindings.find((b) => b && b.key === "Ctrl-Enter");
+  assertEqual(Boolean(modEnterBinding), true, "Mod-Enter キーバインドが登録されるべき");
+  assertEqual(Boolean(ctrlEnterBinding), true, "Ctrl-Enter キーバインドが登録されるべき");
+  assertEqual(modEnterBinding.run(), true, "Mod-Enter 実行で true を返すべき");
+  assertEqual(ctrlEnterBinding.run(), true, "Ctrl-Enter 実行で true を返すべき");
+  assertEqual(applyShortcutCount, 2, "Mod-Enter と Ctrl-Enter の双方で onApplyShortcut が発火するべき");
+});
+
+test("editor: 外部 YAML 更新は Transaction.addToHistory(false) かつ履歴 compartment 再生成で Undo/Redo 履歴を初期化する", () => {
+  const { api } = loadEditorBundleInSandbox();
+  const {
+    EditorState,
+    Compartment,
+    Transaction,
+    undo,
+    redo,
+    undoDepth,
+    redoDepth,
+    externalUpdateAnnotation,
+    dispatchExternalValue,
+  } = api._internals;
+
+  const readOnlyCompartment = new Compartment();
+  const themeCompartment = new Compartment();
+  const historyCompartment = new Compartment();
+
+  const { baseExtensions, getHistoryExtension } = api.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment,
+    themeCompartment,
+    historyCompartment,
+    onApplyShortcut: () => true,
+    onDocChanged: () => {},
+  });
+
+  let state = EditorState.create({
+    doc: "",
+    extensions: baseExtensions,
+  });
+
+  const externalTransactions = [];
+  const applyExternal = (nextValue) => {
+    dispatchExternalValue(
+      (spec) => {
+        const tr = state.update(spec);
+        externalTransactions.push(tr);
+        state = tr.state;
+      },
+      {
+        currentValue: state.doc.toString(),
+        nextValue,
+        historyCompartment,
+        getHistoryExtension,
+      }
+    );
+  };
+
+  // 1) 初期読込（"" -> 初期 YAML）が Undo 履歴に残らないこと
+  const initialYaml = 'version: "1.0"\npages: []';
+  applyExternal(initialYaml);
+  assertEqual(state.doc.toString(), initialYaml, "初期 YAML が反映されるべき");
+  assertEqual(
+    externalTransactions.every(
+      (tr) =>
+        tr.annotation(externalUpdateAnnotation) === true &&
+        tr.annotation(Transaction.addToHistory) === false
+    ),
+    true,
+    "外部更新トランザクションには externalUpdateAnnotation と Transaction.addToHistory(false) が付与されるべき"
+  );
+  assertEqual(undoDepth(state), 0, "初期読込直後は undoDepth が 0 であるべき");
+  assertEqual(redoDepth(state), 0, "初期読込直後は redoDepth が 0 であるべき");
+  const undoAfterInit = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoAfterInit, false, "初期読込直後の undo は何もせず false を返すべき");
+  assertEqual(state.doc.toString(), initialYaml, "初期読込直後の undo で空に戻らないべき");
+
+  // 2) ローカルでユーザー編集し、Undo/Redo 履歴を積む
+  state = state.update({
+    changes: { from: state.doc.length, insert: "\n# local edit 1" },
+    userEvent: "input.type",
+  }).state;
+  state = state.update({
+    changes: { from: state.doc.length, insert: "\n# local edit 2" },
+    userEvent: "input.type",
+  }).state;
+  // 1 回 Undo して Redo 履歴も存在させる
+  const didLocalUndo = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(didLocalUndo, true, "ユーザー編集後は undo できるべき");
+  assertEqual(undoDepth(state) > 0 || redoDepth(state) > 0, true, "外部更新前はローカル履歴が存在するべき");
+
+  // 3) 別ウィンドウからの外部更新を反映 -> 既存 Undo/Redo 履歴が完全初期化されること
+  const remoteYaml = 'version: "1.0"\n# from remote window';
+  applyExternal(remoteYaml);
+  assertEqual(state.doc.toString(), remoteYaml, "外部更新 YAML が反映されるべき");
+  assertEqual(undoDepth(state), 0, "外部更新後は既存 undo 履歴が 0 に初期化されるべき");
+  assertEqual(redoDepth(state), 0, "外部更新後は既存 redo 履歴が 0 に初期化されるべき");
+  const undoAfterRemote = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  const redoAfterRemote = redo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoAfterRemote, false, "外部更新直後の undo は false を返すべき");
+  assertEqual(redoAfterRemote, false, "外部更新直後の redo は false を返すべき");
+  assertEqual(state.doc.toString(), remoteYaml, "外部更新直後の undo/redo で古い設定へ戻らないべき");
+
+  // 4) 外部更新後の新規ユーザー編集は正常に Undo/Redo でき、外部更新直後の内容で止まること
+  const afterNewEdit = remoteYaml + "\n# user edit after sync";
+  state = state.update({
+    changes: { from: state.doc.length, insert: "\n# user edit after sync" },
+    userEvent: "input.type",
+  }).state;
+  assertEqual(undoDepth(state), 1, "外部更新後の新規編集は undo 履歴に積まれるべき");
+
+  const undoNewEdit = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoNewEdit, true, "外部更新後の新規編集は undo できるべき");
+  assertEqual(state.doc.toString(), remoteYaml, "undo で外部更新直後の内容に戻るべき");
+  const undoPastRemote = undo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(undoPastRemote, false, "外部更新より前の状態へは undo できないべき");
+
+  const redoNewEdit = redo({ state, dispatch: (tr) => { state = tr.state; } });
+  assertEqual(redoNewEdit, true, "外部更新後の新規編集は redo できるべき");
+  assertEqual(state.doc.toString(), afterNewEdit, "redo で新規編集後へ戻るべき");
+
+  // 5) 現在値と同一のテキストによる外部再同期でも既存履歴を初期化する
+  applyExternal(afterNewEdit);
+  assertEqual(undoDepth(state), 0, "同一テキストの外部再同期でも undo 履歴が初期化されるべき");
+  assertEqual(redoDepth(state), 0, "同一テキストの外部再同期でも redo 履歴が初期化されるべき");
+});
+
+test("editor: textarea-editor-adapter の契約（getValue / setValue emit 制御 / setReadOnly / subscribe / focus / destroy / matchMedia 追従）", () => {
+  const mockWin = {};
+  const mockDoc = {};
+  const adapterSource = readTextFile("src/editor/textarea-editor-adapter.js");
+  new Function("window", "document", adapterSource)(mockWin, mockDoc);
+
+  const mediaListeners = [];
+  const mockMediaQuery = {
+    matches: false,
+    addEventListener: (_type, listener) => mediaListeners.push(listener),
+    removeEventListener: (_type, listener) => {
+      const idx = mediaListeners.indexOf(listener);
+      if (idx >= 0) mediaListeners.splice(idx, 1);
+    },
+  };
+
+  const textarea = new MockElement("textarea", { id: "yaml-input", connected: true });
+  let shortcutCalls = 0;
+  const adapter = mockWin.__webpageAnnotatorEditor.createYamlEditorAdapter({
+    container: textarea,
+    initialValue: "version: \"1.0\"",
+    readOnly: true,
+    onApplyShortcut: () => {
+      shortcutCalls += 1;
+    },
+    matchMedia: () => mockMediaQuery,
+  });
+
+  assertEqual(adapter.getValue(), 'version: "1.0"', "初期値が反映されるべき");
+  assertEqual(textarea.disabled, true, "初期 readOnly: true が反映されるべき");
+  assertEqual(textarea.getAttribute("aria-readonly"), "true", "aria-readonly が設定されるべき");
+  assertEqual(adapter.getStateInfo().isDarkTheme, false, "初期テーマはライトであるべき");
+
+  // ダークモード切替
+  for (const listener of mediaListeners) {
+    listener({ matches: true });
+  }
+  assertEqual(adapter.getStateInfo().isDarkTheme, true, "matchMedia change でダークテーマに追従するべき");
+
+  // readOnly 中は focus されない
+  adapter.focus();
+  assertEqual(Boolean(textarea._focused), false, "readOnly 中は focus しないべき");
+
+  adapter.setReadOnly(false);
+  assertEqual(textarea.disabled, false, "setReadOnly(false) で編集可能になるべき");
+  adapter.focus();
+  assertEqual(textarea._focused, true, "編集可能時は focus() が要素へ委譲されるべき");
+
+  const received = [];
+  const unsubscribe = adapter.subscribe((val) => received.push(val));
+
+  // emit: false では購読コールバックが発火しない
+  adapter.setValue("external-update", { emit: false });
+  assertEqual(adapter.getValue(), "external-update", "外部反映で値が更新されるべき");
+  assertEqual(received.length, 0, "emit: false では購読コールバックが発火しないべき");
+
+  // emit: true では購読コールバックが発火する
+  adapter.setValue("emitted-update", { emit: true });
+  assertDeepEqual(received, ["emitted-update"], "emit: true では購読コールバックが発火するべき");
+
+  // ユーザー input イベントで購読コールバックが発火する
+  textarea.value = "user-typed";
+  textarea.dispatchEvent("input");
+  assertDeepEqual(received, ["emitted-update", "user-typed"], "input イベントで購読コールバックが発火するべき");
+
+  // Ctrl+Enter / Cmd+Enter で onApplyShortcut が呼ばれる
+  let prevented = 0;
+  textarea.dispatchEvent("keydown", { ctrlKey: true, key: "Enter", preventDefault: () => { prevented += 1; } });
+  textarea.dispatchEvent("keydown", { metaKey: true, key: "Enter", preventDefault: () => { prevented += 1; } });
+  assertEqual(shortcutCalls, 2, "Ctrl+Enter と Cmd+Enter で onApplyShortcut が呼ばれるべき");
+  assertEqual(prevented, 2, "ショートカット発火時は preventDefault() が呼ばれるべき");
+
+  // unsubscribe と destroy 後は通知されない
+  unsubscribe();
+  textarea.value = "after-unsub";
+  textarea.dispatchEvent("input");
+  assertEqual(received.length, 2, "unsubscribe 後は通知されないべき");
+
+  adapter.destroy();
+  assertEqual(mediaListeners.length, 0, "destroy() で matchMedia リスナーが解除されるべき");
+  textarea.dispatchEvent("keydown", { ctrlKey: true, key: "Enter", preventDefault: () => {} });
+  assertEqual(shortcutCalls, 2, "destroy() 後はショートカットが発火しないべき");
+});
+
+test("sidepanel: window.__webpageAnnotatorEditor が存在しない時はフォールバック編集せず明示エラー＋読み取り専用ロックにする", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    disableEditorBundle: true,
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  const snapshot = env.sidepanel.getStateSnapshot();
+  assertEqual(snapshot.editorLoadFailed, true, "editorLoadFailed が true であるべき");
+  assertEqual(snapshot.isEditorReadOnly, true, "isEditorReadOnly が true であるべき");
+  assertEqual(env.elements["yaml-input"].disabled, true, "エディタコンテナが無効化されるべき");
+  assertEqual(
+    env.elements["yaml-input"].getAttribute("aria-readonly"),
+    "true",
+    "aria-readonly が true であるべき"
+  );
+  assertEqual(env.elements["apply-btn"].disabled, true, "描画適用ボタンが無効であるべき");
+  assertEqual(env.elements["clear-btn"].disabled, true, "クリアボタンが無効であるべき");
+  assertEqual(env.elements["ruleset-select"].disabled, true, "ルールセット選択が無効であるべき");
+  assertEqual(
+    env.elements["error-message"].textContent.includes("YAMLエディタモジュールの読み込みに失敗しました"),
+    true,
+    "明示エラーメッセージが表示されるべき"
+  );
+  assertEqual(env.storageSets.length, 0, "ストレージへ書き込みが発生しないべき");
+});
+
+test("sidepanel: エディタ初期化例外時はフォールバック編集せず明示エラー＋読み取り専用ロックにする", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    editorApi: {
+      createYamlEditorAdapter: () => {
+        throw new Error("CodeMirror init boom");
+      },
+    },
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  const snapshot = env.sidepanel.getStateSnapshot();
+  assertEqual(snapshot.editorLoadFailed, true, "初期化例外時は editorLoadFailed が true であるべき");
+  assertEqual(snapshot.isEditorReadOnly, true, "初期化例外時は読み取り専用であるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "適用ボタンは無効であるべき");
+  assertEqual(
+    env.elements["error-message"].textContent.includes("CodeMirror init boom"),
+    true,
+    "初期化失敗の詳細エラーが表示されるべき"
+  );
+});
+
+test("sidepanel: 読込中・読込失敗・移行確認中・適用処理中 (isBusy) でエディタが読み取り専用になり、復帰時に解除される", () => {
+  // 1) 適用処理中 (isBusy) でエディタが読み取り専用になり、完了後に解除される
+  let releaseSave = () => {};
+  let blockSave = false;
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 1,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+    storageSetGate: async () => {
+      if (blockSave) {
+        blockSave = false;
+        await new Promise((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+    },
+  });
+  // 読込完了前は readOnly
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, true, "読込中はエディタが読み取り専用であるべき");
+  assertEqual(env.elements["yaml-input"].disabled, true, "読込中は disabled であるべき");
+
+  flushMicrotasks();
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, false, "読込完了後は編集可能になるべき");
+  assertEqual(env.elements["yaml-input"].disabled, false, "読込完了後は disabled が解除されるべき");
+
+  // 適用処理中 (isBusy)
+  blockSave = true;
+  env.elements["yaml-input"].value = MULTI_PAGE_YAML + "\n";
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+
+  assertEqual(env.sidepanel.getStateSnapshot().isBusy, true, "適用処理中は isBusy が true であるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, true, "適用処理中はエディタが読み取り専用になるべき");
+  assertEqual(env.elements["yaml-input"].disabled, true, "適用処理中は disabled になるべき");
+  assertEqual(
+    env.elements["yaml-input"].getAttribute("aria-readonly"),
+    "true",
+    "適用処理中は aria-readonly=true になるべき"
+  );
+
+  releaseSave();
+  flushMicrotasks();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(env.sidepanel.getStateSnapshot().isBusy, false, "適用完了後は isBusy が false であるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, false, "適用完了後は読み取り専用が解除されるべき");
+  assertEqual(env.elements["yaml-input"].disabled, false, "適用完了後は disabled が解除されるべき");
+
+  // 2) ストレージ読込失敗時は読み取り専用
+  const errEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    storageGetError: "disk error",
+  });
+  flushMicrotasks();
+  assertEqual(errEnv.sidepanel.getStateSnapshot().isEditorReadOnly, true, "読込失敗時は読み取り専用であるべき");
+  assertEqual(errEnv.elements["yaml-input"].disabled, true, "読込失敗時は disabled であるべき");
+
+  // 3) 移行確認中は読み取り専用
+  const migEnv = createSidepanelEnv(jsyaml, [], undefined, {
+    storageData: { yamlConfig: 'rules:\n  - selector: "a"\n' },
+  });
+  flushMicrotasks();
+  assertEqual(migEnv.sidepanel.getStateSnapshot().isEditorReadOnly, true, "移行確認中は読み取り専用であるべき");
+  assertEqual(migEnv.elements["yaml-input"].disabled, true, "移行確認中は disabled であるべき");
+});
+
+test("sidepanel: 外部更新（初期ロード・chrome.storage.onChanged・最新読込）は setValue(emit:false) で反映し自動保存を再発火しない", () => {
+  const sharedHub = createSharedStorageHub({
+    storageData: {
+      annotationsYaml: MULTI_PAGE_YAML,
+      yamlRevision: 1,
+      storageGeneration: "gen-1",
+    },
+  });
+
+  const spyCalls = [];
+  const createSpyEditorApi = () => {
+    const adapterSource = readTextFile("src/editor/textarea-editor-adapter.js");
+    const tmpWin = {};
+    new Function("window", "document", adapterSource)(tmpWin, {});
+    const baseCreate = tmpWin.__webpageAnnotatorEditor.createYamlEditorAdapter;
+    return {
+      createYamlEditorAdapter: (opts) => {
+        const inner = baseCreate(opts);
+        return {
+          ...inner,
+          setValue: (value, setOpts) => {
+            spyCalls.push({ value, emit: setOpts ? setOpts.emit : undefined });
+            return inner.setValue(value, setOpts);
+          },
+        };
+      },
+    };
+  };
+
+  const panelA = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabUrl: "http://localhost/area",
+  });
+  const panelB = createSidepanelEnv(jsyaml, [], undefined, {
+    sharedHub,
+    tabUrl: "http://localhost/area",
+    editorApi: createSpyEditorApi(),
+  });
+  flushMicrotasks();
+
+  assertEqual(spyCalls.length >= 1, true, "初期ロードで setValue が呼ばれるべき");
+  assertEqual(spyCalls[spyCalls.length - 1].emit, false, "初期ロードの setValue は emit: false であるべき");
+
+  // パネル A から保存 -> パネル B に chrome.storage.onChanged で反映
+  const setsBeforeSync = sharedHub.storageSets.length;
+  const updatedFromA = MULTI_PAGE_YAML.replace("画面構成説明", "外部更新テスト");
+  panelA.elements["yaml-input"].value = updatedFromA;
+  panelA.elements["yaml-input"].dispatchEvent("input");
+  panelA.runTimers();
+  flushMicrotasks();
+  flushMicrotasks();
+
+  assertEqual(sharedHub.storageSets.length, setsBeforeSync + 1, "パネルAの保存のみ1回記録されるべき");
+  assertEqual(panelB.elements["yaml-input"].value, updatedFromA, "パネルBに外部更新が反映されるべき");
+  assertEqual(spyCalls[spyCalls.length - 1].emit, false, "onChanged 反映時の setValue は emit: false であるべき");
+
+  // パネル B のタイマーを実行しても再保存（再放送）されない
+  const setsAfterSync = sharedHub.storageSets.length;
+  panelB.runTimers();
+  flushMicrotasks();
+  assertEqual(
+    sharedHub.storageSets.length,
+    setsAfterSync,
+    "外部更新反映後にパネルBから不要な自動保存が再発火しないべき"
+  );
+});
+
+test("sidepanel: Ctrl+Enter / Cmd+Enter で描画適用が発火し、ラベルクリックでエディタへフォーカスする", () => {
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabId: 10,
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: MULTI_PAGE_YAML },
+  });
+  flushMicrotasks();
+
+  // ラベルクリックで focus が呼ばれる
+  env.elements["yaml-editor-label"].dispatchEvent("click");
+  assertEqual(env.elements["yaml-input"]._focused, true, "ラベルクリックでエディタにフォーカスするべき");
+
+  // Ctrl+Enter で適用
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    ctrlKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 1, "Ctrl+Enter で描画適用が実行されるべき");
+
+  // Cmd+Enter でも適用
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    metaKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  flushMicrotasks();
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 2, "Cmd+Enter でも描画適用が実行されるべき");
+});
+
+// --- Issue #5: JSON Schema・位置付き YAML AST・共有セレクタ検証・リアルタイム診断 ---
+
+test("validation: lib/validation.bundle.js と sidepanel.html / background.js が MV3 CSP 準拠でローカルバンドル構成である", () => {
+  const validationBundleSrc = readTextFile("lib/validation.bundle.js");
+  const editorBundleSrc = readTextFile("lib/sidepanel-editor.bundle.js");
+  const sidepanelHtml = readTextFile("sidepanel.html");
+  const backgroundSrc = readTextFile("background.js");
+  const schemaRaw = readTextFile("schema.json");
+  const schemaObj = JSON.parse(schemaRaw);
+
+  assertEqual(schemaObj.additionalProperties, false, "schema.json ルートは additionalProperties: false であるべき");
+  assertEqual(schemaObj.$defs.page.additionalProperties, false, "page は additionalProperties: false であるべき");
+  assertEqual(schemaObj.$defs.ruleset.additionalProperties, false, "ruleset は additionalProperties: false であるべき");
+  assertEqual(schemaObj.$defs.ruleEntry.then.additionalProperties, false, "rule object は additionalProperties: false であるべき");
+
+  assertEqual(/\beval\s*\(/.test(validationBundleSrc), false, "validation.bundle.js に eval() を含まないべき");
+  assertEqual(/\bnew\s+Function\s*\(/.test(validationBundleSrc), false, "validation.bundle.js に new Function() を含まないべき");
+  assertEqual(/\beval\s*\(/.test(editorBundleSrc), false, "sidepanel-editor.bundle.js に eval() を含まないべき");
+  assertEqual(/\bnew\s+Function\s*\(/.test(editorBundleSrc), false, "sidepanel-editor.bundle.js に new Function() を含まないべき");
+
+  const validationScriptIdx = sidepanelHtml.indexOf('<script src="lib/validation.bundle.js"></script>');
+  const configScriptIdx = sidepanelHtml.indexOf('<script src="config.js"></script>');
+  assertEqual(validationScriptIdx >= 0, true, "sidepanel.html は lib/validation.bundle.js を読み込むべき");
+  assertEqual(
+    validationScriptIdx < configScriptIdx,
+    true,
+    "sidepanel.html は config.js より前に lib/validation.bundle.js を読み込むべき"
+  );
+  assertEqual(
+    sidepanelHtml.includes("js-yaml.min.js"),
+    false,
+    "sidepanel.html は旧 js-yaml.min.js に依存しないべき"
+  );
+  assertEqual(
+    backgroundSrc.includes('importScripts("lib/validation.bundle.js")'),
+    true,
+    "background.js は lib/validation.bundle.js を importScripts で読み込むべき"
+  );
+});
+
+test("validation: bundle 欠落時は worker で STORAGE_ERROR・sidepanel で読み取り専用＋明示エラーになる", () => {
+  // 1) background worker で validation bundle 欠落時
+  const hub = createSharedStorageHub({ disableValidationBundle: true });
+  let bgRes = null;
+  hub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: MULTI_PAGE_YAML,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    })
+    .then((r) => {
+      bgRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(bgRes && bgRes.ok, false, "validation bundle 欠落時は保存を拒否するべき");
+  assertEqual(bgRes && bgRes.code, "STORAGE_ERROR", "validation bundle 欠落時は STORAGE_ERROR であるべき");
+  assertEqual(hub.storageSets.length, 0, "validation bundle 欠落時はストレージへ書き込まないべき");
+
+  // 2) sidepanel で validation bundle 欠落時
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "http://localhost/area",
+    disableValidationBundle: true,
+  });
+  flushMicrotasks();
+  assertEqual(env.sidepanel.getStateSnapshot().validationLoadFailed, true, "validationLoadFailed が true であるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, true, "エディタは読み取り専用になるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "描画適用ボタンは無効化されるべき");
+  assertEqual(
+    env.elements["error-message"].textContent.includes("YAML検証モジュール"),
+    true,
+    "明示的な読み込みエラーが表示されるべき"
+  );
+});
+
+test("validation: schema.json と diagnoseConfig が未知キー・複数エラー・警告を同時検出し正確な範囲を返す", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const yamlText = [
+    'version: "1.0"',
+    "unknownRootKey: 1",
+    "pages:",
+    '  - name: "対象ページ"',
+    '    url_pattern_type: "regex"',
+    '    url_pattern: "[unclosed"',
+    "    rouned: true",
+    "    fontSize: 9007199254740992",
+    "    rulesets:",
+    '      - name: "重複セット"',
+    "        extraRsKey: true",
+    "        rules:",
+    '          - selector: "a"',
+    "            pading: 4",
+    '            color: "not-a-color"',
+    "            padding: -2",
+    '          - selector: "div >>> p"',
+    '      - name: "重複セット"',
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const diag = config.diagnoseConfig(yamlText);
+  assertEqual(diag.ok, false, "エラーがあるため ok は false であるべき");
+
+  const errorMessages = diag.errors.map((d) => d.message);
+  const warningMessages = diag.warnings.map((d) => d.message);
+
+  // 未知キーが 4 階層すべて同時に検出される
+  for (const unknownKey of ["unknownRootKey", "rouned", "extraRsKey", "pading"]) {
+    const found = diag.errors.find((d) => d.message.includes(`未定義のキー '${unknownKey}'`));
+    assertEqual(Boolean(found), true, `未定義キー '${unknownKey}' がエラーとして検出されるべき`);
+    assertEqual(
+      yamlText.slice(found.from, found.to),
+      unknownKey,
+      `未定義キー '${unknownKey}' の範囲は値ではなくキー自身のトークンを指すべき`
+    );
+  }
+
+  // 安全整数上限超 (MAX_SAFE_INTEGER + 1)
+  const fontSizeErr = diag.errors.find((d) => d.message.includes("'fontSize'"));
+  assertEqual(Boolean(fontSizeErr), true, "MAX_SAFE_INTEGER + 1 の fontSize がエラー検出されるべき");
+  assertEqual(
+    yamlText.slice(fontSizeErr.from, fontSizeErr.to),
+    "9007199254740992",
+    "fontSize エラー範囲は該当値トークンを指すべき"
+  );
+
+  // 意味検証エラー: 不正正規表現 + ルールセット名重複
+  assertEqual(
+    errorMessages.some((m) => m.includes("正規表現が不正")),
+    true,
+    "不正な regex url_pattern も同時に検出されるべき"
+  );
+  assertEqual(
+    errorMessages.some((m) => m.includes('ルールセット名 "重複セット" が重複しています')),
+    true,
+    "ルールセット名重複も同時に検出されるべき"
+  );
+
+  // 警告: 不正セレクタ + 不正色 + 負の padding（schema error ではなく warning）
+  assertEqual(
+    warningMessages.some((m) => m.includes("不正なCSSセレクタ")),
+    true,
+    "不正セレクタ警告も同時に収集されるべき"
+  );
+  assertEqual(
+    warningMessages.some((m) => m.includes("不正な色")),
+    true,
+    "不正色警告も同時に収集されるべき"
+  );
+  assertEqual(
+    warningMessages.some((m) => m.includes("不正な padding")),
+    true,
+    "不正 padding 警告も同時に収集されるべき"
+  );
+});
+
+test("validation: 位置マッピング（空文書 [0,0]・required 親範囲・CRLF・Unicode・anchor/merge/alias・重複キー・複数文書・alias上限）", () => {
+  const { config } = createConfigEnv(jsyaml);
+
+  // 1) 空文書は [0, 0] point diagnostic
+  const emptyDiag = config.diagnoseConfig("");
+  assertEqual(emptyDiag.ok, false, "空文書はエラーであるべき");
+  assertEqual(emptyDiag.errors.length, 1, "空文書エラーは1件であるべき");
+  assertEqual(emptyDiag.errors[0].from, 0, "空文書 from は 0");
+  assertEqual(emptyDiag.errors[0].to, 0, "空文書 to は 0");
+  assertEqual(emptyDiag.errors[0].line, 1, "空文書 line は 1");
+  assertEqual(emptyDiag.errors[0].col, 1, "空文書 col は 1");
+
+  // 2) 非空文書は必ず non-zero-width 範囲（CRLF・日本語 Unicode 含む）
+  const crlfUnicodeYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "日本語ページ名"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "日本語ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    "            タイポキー: 123",
+  ].join("\r\n");
+  const crlfDiag = config.diagnoseConfig(crlfUnicodeYaml);
+  assertEqual(crlfDiag.ok, false, "CRLF+Unicode の未知キーはエラーであるべき");
+  const typoErr = crlfDiag.errors.find((d) => d.message.includes("タイポキー"));
+  assertEqual(Boolean(typoErr), true, "日本語未知キーが検出されるべき");
+  assertEqual(typoErr.line, 9, "CRLF 改行でも行番号が 9 になるべき");
+  assertEqual(typoErr.col, 13, "列番号が 13 になるべき");
+  assertEqual(
+    crlfUnicodeYaml.slice(typoErr.from, typoErr.to),
+    "タイポキー",
+    "CRLF+Unicode 環境でも文字オフセットがキーを正確に切り出せるべき"
+  );
+
+  // 3) required 欠落は親オブジェクト範囲を指す
+  const missingReqYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "url欠落ページ"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+  const missingReqDiag = config.diagnoseConfig(missingReqYaml);
+  assertEqual(missingReqDiag.ok, false, "url_pattern 欠落はエラーであるべき");
+  const reqErr = missingReqDiag.errors.find((d) => d.message.includes("'url_pattern'"));
+  assertEqual(Boolean(reqErr), true, "url_pattern 必須エラーが検出されるべき");
+  assertEqual(reqErr.line, 3, "required エラーは親 page オブジェクト開始行を指すべき");
+  assertEqual(reqErr.to > reqErr.from, true, "非空文書エラーは non-zero-width であるべき");
+
+  // 4) anchor / merge key (<<) 経由のプロパティ検証と位置解決
+  const mergeYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - &base_page',
+    '    name: "基準ページ"',
+    '    url_pattern: "*"',
+    "    fontSize: 14",
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    "  - <<: *base_page",
+    '    name: "派生ページ"',
+  ].join("\n");
+  const mergeDiag = config.diagnoseConfig(mergeYaml);
+  assertEqual(mergeDiag.ok, true, "有効な anchor / merge key は受理されるべき");
+  assertEqual(mergeDiag.config.pages.length, 2, "merge で2ページが解決されるべき");
+  assertEqual(mergeDiag.config.pages[1].fontSize, 14, "merge 元の fontSize が継承されるべき");
+
+  // 5) 重複キー拒否
+  const dupKeyYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "A"',
+    '    name: "B"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+  const dupDiag = config.diagnoseConfig(dupKeyYaml);
+  assertEqual(dupDiag.ok, false, "重複キーはエラーになるべき");
+
+  // 6) 複数ドキュメント拒否
+  const multiDocYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "A"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    "---",
+    'version: "1.0"',
+  ].join("\n");
+  const multiDocDiag = config.diagnoseConfig(multiDocYaml);
+  assertEqual(multiDocDiag.ok, false, "複数ドキュメント YAML はエラーになるべき");
+  assertEqual(
+    multiDocDiag.errors.some((d) => d.message.includes("複数のYAMLドキュメント")),
+    true,
+    "複数ドキュメントエラーメッセージが返るべき"
+  );
+
+  // 7) alias 展開上限 (>100) 拒否
+  const aliasBombYaml = [
+    "a: &a [1, 1, 1, 1, 1]",
+    "b: &b [*a, *a, *a, *a, *a]",
+    "c: &c [*b, *b, *b, *b, *b]",
+    "d: &d [*c, *c, *c, *c, *c]",
+    'version: "1.0"',
+  ].join("\n");
+  const bombDiag = config.diagnoseConfig(aliasBombYaml);
+  assertEqual(bombDiag.ok, false, "過剰な alias 展開は maxAliasCount で拒否されるべき");
+});
+
+test("validation: yaml パッケージ移行のパーサ差分互換（anchor / merge / timestamp / duplicate / multi-doc / malformed）", () => {
+  const bundle = loadValidationBundle();
+  const parseNew = (src) => {
+    const docs = bundle.yaml.parseAllDocuments(src, {
+      version: "1.2",
+      merge: true,
+      customTags: ["timestamp"],
+      uniqueKeys: true,
+    });
+    if (docs.length > 1) {
+      throw new Error("multi-doc");
+    }
+    if (docs[0].errors.length > 0) {
+      throw new Error(docs[0].errors[0].message);
+    }
+    return docs[0].toJS({ maxAliasCount: 100 });
+  };
+
+  const fixtures = [
+    ["anchor+merge", "base: &b\n  x: 1\nchild:\n  <<: *b\n  y: 2\n", true],
+    ["timestamp", "ts: 2026-12-09T00:00:00Z\n", true],
+    ["duplicate key", "a: 1\na: 2\n", false],
+    ["multi-doc", "a: 1\n---\nb: 2\n", false],
+    ["malformed YAML", "a: [1, 2\n", false],
+  ];
+
+  for (const [label, src, expectValid] of fixtures) {
+    let oldOk = true;
+    let oldVal = null;
+    try {
+      oldVal = jsyaml.load(src);
+    } catch (_e) {
+      oldOk = false;
+    }
+    let newOk = true;
+    let newVal = null;
+    try {
+      newVal = parseNew(src);
+    } catch (_e) {
+      newOk = false;
+    }
+    assertEqual(oldOk, expectValid, `js-yaml (${label}) の受理結果`);
+    assertEqual(newOk, expectValid, `yaml (${label}) の受理結果が js-yaml と一致するべき`);
+    if (expectValid && label === "timestamp") {
+      assertEqual(newVal.ts instanceof Date, true, "timestamp タグが Date として解釈されるべき");
+      assertEqual(
+        newVal.ts.toISOString(),
+        oldVal.ts.toISOString(),
+        "timestamp の解釈結果が js-yaml と一致するべき"
+      );
+    }
+    if (expectValid && label === "anchor+merge") {
+      assertDeepEqual(newVal.child, oldVal.child, "anchor/merge の展開結果が js-yaml と一致するべき");
+    }
+  }
+});
+
+test("validation: 共有 CSS セレクタ検証・DOM 互換警告・worker と sidepanel の保存判定同値性", () => {
+  const bundle = loadValidationBundle();
+
+  const validSelectors = [
+    "a",
+    "button, input[type='submit']",
+    "div:has(> a)",
+    ":is(.a, .b)",
+    ":where(h1, h2)",
+    "li:nth-child(2n+1 of .item)",
+    "input:not(:disabled)",
+    "a::after",
+  ];
+  for (const sel of validSelectors) {
+    assertEqual(bundle.validateCssSelector(sel).valid, true, `有効なセレクタ "${sel}" が受理されるべき`);
+  }
+
+  const invalidSelectors = [
+    "",
+    "a,",
+    ",a",
+    "a, , b",
+    "div >>> p",
+    "div > > p",
+    ":unknown-pseudo",
+    "::unknown-element",
+    ":is()",
+    ":not()",
+    ":nth-child(foo)",
+    ":has(:has(a))",
+    ":hover(a)",
+    "[unclosed",
+    `${"a".repeat(4097)}`,
+    `${":is(".repeat(33)}a${")".repeat(33)}`,
+  ];
+  for (const sel of invalidSelectors) {
+    assertEqual(
+      bundle.validateCssSelector(sel).valid,
+      false,
+      `不正なセレクタ (${sel.slice(0, 30)}) が拒否されるべき`
+    );
+  }
+
+  // Worker は globalThis.jsyaml 不在でも validation.bundle.js で全保存経路を検証し、
+  // 全セレクタ不正（末尾カンマ・未知 pseudo 等）を拒否する
+  const allInvalidSelectorYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "不正セレクタのみ"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a,"',
+    '          - selector: "button:unknown-pseudo"',
+  ].join("\n");
+
+  const workerHub = createSharedStorageHub({ jsyaml: undefined });
+  for (const msg of [
+    {
+      type: "STORAGE_UPDATE_YAML",
+      yaml: allInvalidSelectorYaml,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    },
+    {
+      type: "STORAGE_FORCE_OVERWRITE_YAML",
+      yaml: allInvalidSelectorYaml,
+    },
+    {
+      type: "STORAGE_RESET_DEFAULT",
+      yaml: allInvalidSelectorYaml,
+    },
+    {
+      type: "STORAGE_DISMISS_LEGACY",
+      defaultYaml: allInvalidSelectorYaml,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    },
+  ]) {
+    let res = null;
+    workerHub.background.handleStorageMessage(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.ok, false, `worker ${msg.type} は全セレクタ不正 YAML を拒否するべき`);
+    assertEqual(res && res.code, "INVALID_YAML", `worker ${msg.type} は INVALID_YAML を返すべき`);
+  }
+  assertEqual(workerHub.storageSets.length, 0, "全セレクタ不正 YAML は一度も保存されないべき");
+
+  // sidepanel と worker の保存判定同値（DOM が拒否しても共有 validator が有効なら保存を分岐させず互換性警告のみ表示）
+  const strictDom = {
+    createDocumentFragment: () => ({
+      querySelector: (sel) => {
+        if (sel === "div:has(> a)") {
+          throw new Error("Simulated older DOM rejection");
+        }
+        return null;
+      },
+    }),
+    createElement: (tag) => new MockElement(tag),
+  };
+  const compatYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "互換テスト"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "div:has(> a)"',
+  ].join("\n");
+  const { config: sidepanelConfig } = createConfigEnv(jsyaml, { document: strictDom });
+  const sidepanelDiag = sidepanelConfig.diagnoseConfig(compatYaml);
+  assertEqual(sidepanelDiag.ok, true, "DOM 互換差異だけでは保存判定を worker と分岐させないべき");
+  assertEqual(sidepanelDiag.config.pages[0].rulesets[0].rules.length, 1, "有効ルール件数は worker と一致するべき");
+  assertEqual(
+    sidepanelDiag.warnings.some((w) => w.source === "compat" && w.message.includes("互換性警告")),
+    true,
+    "DOM 拒否時はユーザーへ互換性警告を返すべき"
+  );
+
+  let workerCompatRes = null;
+  workerHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: compatYaml,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    })
+    .then((r) => {
+      workerCompatRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(workerCompatRes && workerCompatRes.ok, true, "worker も同じ YAML を保存許可するべき");
+});
+
+test("sidepanel: リアルタイム診断でエラー時は保存/適用ブロック・警告のみは許可しエディタ診断とサマリーを更新する", () => {
+  const sentMessages = [];
+  const validYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "初期ページ"',
+    '    url_pattern: "http://*/area"',
+    "    rulesets:",
+    '      - name: "基本"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+
+  const env = createSidepanelEnv(jsyaml, sentMessages, { ok: true, count: 1, warnings: [] }, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: validYaml },
+  });
+  flushMicrotasks();
+
+  // 1) 未知キーを含むエラー YAML -> 200ms 後に自動保存ブロック・apply 無効・エディタ診断・サマリー反映
+  const errorYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "初期ページ"',
+    '    url_pattern: "http://*/area"',
+    "    rouned: true",
+    "    rulesets:",
+    '      - name: "基本"',
+    "        rules:",
+    '          - selector: "a"',
+    "            pading: 4",
+  ].join("\n");
+  env.elements["yaml-input"].value = errorYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.runTimers();
+  flushMicrotasks();
+
+  assertEqual(env.storageData.annotationsYaml, validYaml, "エラー時は直前の正常保存を上書きしないべき");
+  assertEqual(env.sidepanel.canAutoSave(), false, "診断エラー時は自動保存禁止であるべき");
+  assertEqual(env.sidepanel.canApply(), false, "診断エラー時は描画適用禁止であるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "診断エラー時は描画適用ボタンが無効化されるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, false, "診断エラー時もエディタ自体は編集可能であるべき");
+
+  const editorDiags = env.sidepanel.getEditorAdapter().getDiagnostics();
+  assertEqual(editorDiags.length, 2, "2件の未知キー診断がエディタへ渡されるべき");
+  assertEqual(
+    env.elements["diagnostics-summary"].className.includes("visible has-error"),
+    true,
+    "下部サマリーがエラー状態で表示されるべき"
+  );
+  assertEqual(env.elements["diagnostics-summary"].dataset.errorCount, "2", "エラー件数 2 が表示されるべき");
+
+  // Ctrl+Enter も診断エラー時はブロックされる
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    ctrlKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 0, "診断エラー時は Ctrl+Enter でも描画適用しないべき");
+
+  // 2) 警告のみの YAML（不正セレクタ + 有効ルール 1 件）-> 保存・適用を許可しつつ警告診断を表示
+  const warningOnlyYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "初期ページ"',
+    '    url_pattern: "http://*/area"',
+    "    rulesets:",
+    '      - name: "基本"',
+    "        rules:",
+    '          - selector: "a,"',
+    '          - selector: "button"',
+    '            color: "invalid-color"',
+  ].join("\n");
+  env.elements["yaml-input"].value = warningOnlyYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.runTimers();
+  flushMicrotasks();
+
+  assertEqual(
+    env.storageData.annotationsYaml,
+    warningOnlyYaml,
+    "警告のみの YAML は自動保存されるべき"
+  );
+  assertEqual(env.sidepanel.canAutoSave(), true, "警告のみなら自動保存許可であるべき");
+  assertEqual(env.sidepanel.canApply(), true, "警告のみなら描画適用許可であるべき");
+  assertEqual(env.elements["apply-btn"].disabled, false, "警告のみなら描画適用ボタンは有効であるべき");
+  assertEqual(
+    env.elements["diagnostics-summary"].className.includes("visible warning-only"),
+    true,
+    "警告のみサマリーが表示されるべき"
+  );
+  assertEqual(env.elements["diagnostics-summary"].dataset.warningCount, "2", "警告件数 2 が表示されるべき");
+
+  // 警告のみなら描画適用も成功する
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 1, "警告のみの YAML は描画適用できるべき");
+});
+
+test("editor: CodeMirror バンドルが @codemirror/lint の setDiagnostics と空文書 [0,0] 診断を保持できる", () => {
+  const { api: editorBundle } = loadEditorBundleInSandbox();
+  const { EditorState, Compartment, setDiagnostics, forEachDiagnostic, diagnosticCount } =
+    editorBundle._internals;
+
+  const { baseExtensions } = editorBundle.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment: new Compartment(),
+    themeCompartment: new Compartment(),
+    historyCompartment: new Compartment(),
+  });
+
+  // 非空文書での error + warning 診断反映
+  let state = EditorState.create({
+    doc: 'version: "1.0"\nunknownKey: 1\n',
+    extensions: baseExtensions,
+  });
+  state = state.update(
+    setDiagnostics(state, [
+      { from: 15, to: 25, severity: "error", message: "未定義キー" },
+      { from: 0, to: 7, severity: "warning", message: "テスト警告" },
+    ])
+  ).state;
+  assertEqual(diagnosticCount(state), 2, "CodeMirror state に 2 件の診断が登録されるべき");
+  const collected = [];
+  forEachDiagnostic(state, (d) => collected.push({ from: d.from, to: d.to, severity: d.severity }));
+  assertDeepEqual(
+    collected,
+    [
+      { from: 0, to: 7, severity: "warning" },
+      { from: 15, to: 25, severity: "error" },
+    ],
+    "登録された診断範囲と重大度が一致するべき"
+  );
+
+  // 空文書 [0, 0] point diagnostic
+  let emptyState = EditorState.create({ doc: "", extensions: baseExtensions });
+  emptyState = emptyState.update(
+    setDiagnostics(emptyState, [{ from: 0, to: 0, severity: "error", message: "YAMLを入力してください。" }])
+  ).state;
+  assertEqual(diagnosticCount(emptyState), 1, "空文書でも [0,0] point diagnostic が保持されるべき");
 });
 
 let passed = 0;

@@ -258,6 +258,7 @@
       align-items: center;
       font-weight: 600;
       font-size: 12px;
+      cursor: pointer;
     }
 
     .shortcut-hint {
@@ -266,29 +267,43 @@
       font-size: 11px;
     }
 
-    #yaml-input {
+    #yaml-editor {
       flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
       width: 100%;
       min-height: 160px;
-      padding: 10px;
       border: 1px solid var(--border);
       border-radius: 6px;
       background: var(--surface);
       color: var(--text);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      font-size: 12px;
-      line-height: 1.5;
-      resize: vertical;
-      tab-size: 2;
+      overflow: hidden;
     }
 
-    #yaml-input:focus {
+    #yaml-editor:focus-within {
       outline: 2px solid var(--primary);
       outline-offset: -1px;
     }
 
-    #yaml-input:disabled {
+    #yaml-editor .cm-editor {
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 160px;
+      outline: none;
+    }
+
+    #yaml-editor .cm-editor.cm-focused {
+      outline: none;
+    }
+
+    #yaml-editor.is-readonly {
       opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    #yaml-editor.is-readonly .cm-editor,
+    #yaml-editor.is-readonly .cm-content,
+    #yaml-editor.is-readonly .cm-gutters {
       cursor: not-allowed;
     }
 
@@ -364,6 +379,55 @@
       border-color: var(--success-border);
       color: var(--success-text);
     }
+
+    .diagnostics-summary {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 140px;
+      overflow-y: auto;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+
+    .diagnostics-summary.visible {
+      display: flex;
+    }
+
+    .diagnostics-summary.has-error {
+      border-color: var(--error-border);
+      background: var(--error-bg);
+    }
+
+    .diagnostics-summary.warning-only {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+
+    .diagnostics-summary-header {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .diagnostics-list {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .diagnostics-item.error {
+      color: var(--error-text);
+    }
+
+    .diagnostics-item.warning {
+      color: var(--warn-text);
+    }
   </style>
 </head>
 <body>
@@ -421,11 +485,12 @@
     </section>
 
     <section class="editor-section">
-      <label class="editor-label" for="yaml-input">
+      <div id="yaml-editor-label" class="editor-label">
         <span>YAML設定</span>
         <span class="shortcut-hint">Ctrl+Enter で適用</span>
-      </label>
-      <textarea id="yaml-input" disabled spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      </div>
+      <div id="yaml-editor" class="yaml-editor is-readonly" role="region" aria-labelledby="yaml-editor-label" aria-readonly="true" data-readonly="true"></div>
+      <section id="diagnostics-summary" class="diagnostics-summary" role="region" aria-label="YAML診断サマリー" aria-live="polite"></section>
     </section>
 
     <div class="actions">
@@ -438,8 +503,9 @@
     <div id="error-message" class="message-box" role="alert" aria-live="assertive"></div>
   </main>
 
-  <script src="lib/js-yaml.min.js"></script>
+  <script src="lib/validation.bundle.js"></script>
   <script src="config.js"></script>
+  <script src="lib/sidepanel-editor.bundle.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>
