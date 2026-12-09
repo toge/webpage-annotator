@@ -2021,6 +2021,9 @@ test("config: trailing slash equivalence for URL matching", () => {
     ["regex", "https://example\\.com/path\\?page=1", "https://example.com/path/?page=1", false],
     ["wildcard", "https://example.com/path/", "https://example.com/path//", false],
     ["wildcard", "https://example.com/path//", "https://example.com/path/", false],
+    ["wildcard", "https://example.com/path//", "https://example.com/path", false],
+    ["wildcard", "https://example.com/path//", "https://example.com/path//", true],
+    ["wildcard", "https://example.com/", "https://example.com//", false],
     ["wildcard", "https://example.com/path", "https://example.com/path/more", false],
     // Hash exclusion remains
     ["wildcard", "https://example.com/path", "https://example.com/path/#section", true],
