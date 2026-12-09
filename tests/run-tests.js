@@ -10516,6 +10516,20 @@ test("validation: 共有 CSS セレクタ検証・DOM 互換警告・worker と 
     `${"a".repeat(4097)}`,
     `${":is(".repeat(33)}a${")".repeat(33)}`,
   ];
+  const browserUnsupportedSelectors = [
+    ":blank",
+    ":buffering",
+    ":closed",
+    ":local-link",
+    ":muted",
+    ":paused",
+    ":playing",
+    ":seeking",
+    ":stalled",
+    ":target-within",
+    ":volume-locked",
+  ];
+  invalidSelectors.push(...browserUnsupportedSelectors);
   for (const sel of invalidSelectors) {
     assertEqual(
       bundle.validateCssSelector(sel).valid,
@@ -10525,7 +10539,7 @@ test("validation: 共有 CSS セレクタ検証・DOM 互換警告・worker と 
   }
 
   // Worker は globalThis.jsyaml 不在でも validation.bundle.js で全保存経路を検証し、
-  // 全セレクタ不正（末尾カンマ・未知 pseudo 等）を拒否する
+  // 全セレクタ不正（ブラウザ未対応 pseudo 等）を拒否する
   const allInvalidSelectorYaml = [
     'version: "1.0"',
     "pages:",
@@ -10534,8 +10548,8 @@ test("validation: 共有 CSS セレクタ検証・DOM 互換警告・worker と 
     "    rulesets:",
     '      - name: "rs"',
     "        rules:",
-    '          - selector: "a,"',
-    '          - selector: "button:unknown-pseudo"',
+    '          - selector: ":blank"',
+    '          - selector: ":buffering"',
   ].join("\n");
 
   const workerHub = createSharedStorageHub({ jsyaml: undefined });
