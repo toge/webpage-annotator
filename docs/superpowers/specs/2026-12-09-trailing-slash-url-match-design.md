@@ -84,8 +84,8 @@ Issue #13。
 
 ## GitHub 運用
 
-1. Issue #13 を作成する。
-2. 最新の `main` 相当から `feat/issue-13-trailing-slash-url-match` で作業する。
+1. 作成済みの Issue #13 を要件の正として使用する。
+2. 最新の `main` から `feat/issue-13-trailing-slash-url-match` で作業する。
 3. 失敗テスト、実装、文書を論理的なコミット単位に分ける。
-4. 全テストを通して PR を作成し、PR 本文から Issue #13 を参照する。
+4. 全テストを通して `main` 宛の PR を作成し、PR 本文に `Closes #13` を記載する。
 5. PR の自動マージは行わず、レビュー後のマージは人間が行う。
