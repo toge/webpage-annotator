@@ -23,6 +23,7 @@
 
 - [ ] 作業ブランチが `feat/issue-13-trailing-slash-url-match` であることを確認する。
 - [ ] Issue #13 が `OPEN` であることを `gh issue view 13 --repo toge/webpage-annotator` で確認する。
+- [ ] `git fetch origin && git rebase origin/main` を実行し、`git log --oneline origin/main..HEAD` に Issue #13 関連コミットだけがあることを確認する。
 - [ ] 既存の未追跡 plan ファイルをステージ・コミットしない。
 
 ### Task 1: 末尾スラッシュ照合の失敗テストを追加する
@@ -66,6 +67,7 @@ test("config: single trailing slash is optional without query for wildcard and r
     ["wildcard", "https://example.com/path?page=1", "https://example.com/path/?page=1", false],
     ["regex", "https://example\\\\.com/path\\\\?page=1", "https://example.com/path/?page=1", false],
     ["wildcard", "https://example.com/path/", "https://example.com/path//", false],
+    ["wildcard", "https://example.com/path//", "https://example.com/path/", false],
     ["wildcard", "https://example.com/path", "https://example.com/path/more", false],
     ["wildcard", "https://example.com/path", "https://example.com/path/#section", true],
   ];
@@ -232,7 +234,7 @@ git --no-pager diff origin/main...HEAD
 git --no-pager status --short
 ```
 
-Expected: 対象の設計書・テスト・実装・README だけがブランチ差分に含まれ、既存未追跡 plan ファイルは未ステージで残る。
+Expected: `origin/main` を基準としたブランチ差分に対象の設計書・計画書・テスト・実装・README だけが含まれ、過去 Issue 用の設計コミットや既存未追跡 plan ファイルは含まれない。
 
 - [ ] **Step 2: ブランチをpushする**
 
