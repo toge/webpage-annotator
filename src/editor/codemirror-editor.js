@@ -12,6 +12,7 @@ import {
   undoDepth,
 } from "@codemirror/commands";
 import { yaml } from "@codemirror/lang-yaml";
+import { diagnosticCount, forEachDiagnostic, lintGutter, setDiagnostics } from "@codemirror/lint";
 import {
   HighlightStyle,
   indentUnit,
@@ -191,6 +192,22 @@ const lightEditorTheme = EditorView.theme(
       color: "#cf222e",
       fontStyle: "italic",
     },
+    ".cm-gutter-lint": {
+      width: "16px",
+    },
+    ".cm-tooltip-lint": {
+      backgroundColor: "#ffffff",
+      color: "#1f2328",
+      border: "1px solid #d0d7de",
+      borderRadius: "6px",
+      fontSize: "12px",
+    },
+    ".cm-diagnostic-error": {
+      borderLeft: "3px solid #cf1322",
+    },
+    ".cm-diagnostic-warning": {
+      borderLeft: "3px solid #ad6800",
+    },
   },
   { dark: false }
 );
@@ -251,6 +268,22 @@ const darkEditorTheme = EditorView.theme(
       color: "#ff7b72",
       fontStyle: "italic",
     },
+    ".cm-gutter-lint": {
+      width: "16px",
+    },
+    ".cm-tooltip-lint": {
+      backgroundColor: "#161b22",
+      color: "#e6edf3",
+      border: "1px solid #30363d",
+      borderRadius: "6px",
+      fontSize: "12px",
+    },
+    ".cm-diagnostic-error": {
+      borderLeft: "3px solid #ff7b72",
+    },
+    ".cm-diagnostic-warning": {
+      borderLeft: "3px solid #e3b341",
+    },
   },
   { dark: true }
 );
@@ -289,6 +322,7 @@ export function createCodeMirrorExtensions({
 
   const baseExtensions = [
     yaml(),
+    lintGutter(),
     lineNumbers(),
     highlightActiveLine(),
     highlightActiveLineGutter(),
@@ -322,6 +356,9 @@ export function createCodeMirrorExtensions({
     baseExtensions,
     getThemeExtension,
     getHistoryExtension,
+    applyDiagnostics: (view, diagnostics) => {
+      view.dispatch(setDiagnostics(view.state, diagnostics));
+    },
   };
 }
 
@@ -357,6 +394,10 @@ if (typeof window !== "undefined") {
       redoDepth,
       externalUpdateAnnotation,
       dispatchExternalValue,
+      lintGutter,
+      setDiagnostics,
+      forEachDiagnostic,
+      diagnosticCount,
     },
   };
 }

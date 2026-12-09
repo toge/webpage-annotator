@@ -1,0 +1,147 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://webpage-annotator.local/schema.json",
+  "title": "Webpage Annotator YAML Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "pages"],
+  "properties": {
+    "version": {
+      "oneOf": [
+        { "const": "1.0" },
+        { "const": 1 }
+      ]
+    },
+    "pages": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/page" }
+    }
+  },
+  "$defs": {
+    "nullableStartNumber": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      ]
+    },
+    "nullableNumberingMode": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "enum": ["global", "perRule"]
+        }
+      ]
+    },
+    "nullableBoolean": {
+      "anyOf": [
+        { "type": "null" },
+        { "type": "boolean" }
+      ]
+    },
+    "nullableFontSize": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      ]
+    },
+    "nullableString": {
+      "anyOf": [
+        { "type": "null" },
+        { "type": "string" }
+      ]
+    },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "url_pattern", "rulesets"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "url_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "url_pattern_type": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "enum": ["wildcard", "regex"]
+            }
+          ]
+        },
+        "startNumber": { "$ref": "#/$defs/nullableStartNumber" },
+        "numberingMode": { "$ref": "#/$defs/nullableNumberingMode" },
+        "rounded": { "$ref": "#/$defs/nullableBoolean" },
+        "fontSize": { "$ref": "#/$defs/nullableFontSize" },
+        "rulesets": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ruleset" }
+        }
+      }
+    },
+    "ruleset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "rules"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "startNumber": { "$ref": "#/$defs/nullableStartNumber" },
+        "numberingMode": { "$ref": "#/$defs/nullableNumberingMode" },
+        "rounded": { "$ref": "#/$defs/nullableBoolean" },
+        "fontSize": { "$ref": "#/$defs/nullableFontSize" },
+        "rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ruleEntry" }
+        }
+      }
+    },
+    "ruleEntry": {
+      "if": { "type": "object" },
+      "then": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["selector"],
+        "properties": {
+          "selector": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "color": { "$ref": "#/$defs/nullableString" },
+          "padding": {
+            "anyOf": [
+              { "type": "null" },
+              {
+                "type": "number",
+                "minimum": 0
+              }
+            ]
+          },
+          "prefix": { "$ref": "#/$defs/nullableString" },
+          "suffix": { "$ref": "#/$defs/nullableString" },
+          "text": { "$ref": "#/$defs/nullableString" }
+        }
+      }
+    }
+  }
+}
