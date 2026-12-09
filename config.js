@@ -1436,6 +1436,14 @@
     return normalized || null;
   };
 
+  const getUrlMatchCandidates = (url) => {
+    if (url.includes("?") || url.endsWith("//")) {
+      return [url];
+    }
+    const alternateUrl = url.endsWith("/") ? url.slice(0, -1) : `${url}/`;
+    return [url, alternateUrl];
+  };
+
   const findMatchingPage = (pages, url) => {
     if (!Array.isArray(pages)) {
       return null;
@@ -1444,8 +1452,9 @@
     if (!targetUrl) {
       return null;
     }
+    const targetUrls = getUrlMatchCandidates(targetUrl);
     for (const page of pages) {
-      if (page && page.urlRegex instanceof RegExp && page.urlRegex.test(targetUrl)) {
+      if (page && page.urlRegex instanceof RegExp && targetUrls.some(candidate => page.urlRegex.test(candidate))) {
         return page;
       }
     }

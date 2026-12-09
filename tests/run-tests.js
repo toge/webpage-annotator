@@ -2000,6 +2000,87 @@ test("config: wildcard and regex both full-match normalized URL", () => {
   );
 });
 
+test("config: trailing slash equivalence for URL matching", () => {
+  const { config } = createConfigEnv(jsyaml);
+
+  // Case matrix: [url_pattern_type, pattern, url, shouldMatch]
+  const cases = [
+    // Positive cases: root URL and normal path with vs without single trailing slash
+    ["wildcard", "https://example.com", "https://example.com/", true],
+    ["wildcard", "https://example.com/", "https://example.com", true],
+    ["wildcard", "https://example.com/path", "https://example.com/path/", true],
+    ["wildcard", "https://example.com/path/", "https://example.com/path", true],
+    ["regex", "https://example\\.com", "https://example.com/", true],
+    ["regex", "https://example\\.com/", "https://example.com", true],
+    ["regex", "https://example\\.com/path", "https://example.com/path/", true],
+    ["regex", "https://example\\.com/path/", "https://example.com/path", true],
+    // Negative cases
+    ["wildcard", "https://example.com/path", "http://example.com/path/", false],
+    ["wildcard", "https://example.com/path", "https://example.com/path/?page=1", false],
+    ["wildcard", "https://example.com/path?page=1", "https://example.com/path/?page=1", false],
+    ["regex", "https://example\\.com/path\\?page=1", "https://example.com/path/?page=1", false],
+    ["wildcard", "https://example.com/path/", "https://example.com/path//", false],
+    ["wildcard", "https://example.com/path//", "https://example.com/path/", false],
+    ["wildcard", "https://example.com/path//", "https://example.com/path", false],
+    ["wildcard", "https://example.com/path//", "https://example.com/path//", true],
+    ["wildcard", "https://example.com/", "https://example.com//", false],
+    ["wildcard", "https://example.com/path", "https://example.com/path/more", false],
+    // Hash exclusion remains
+    ["wildcard", "https://example.com/path", "https://example.com/path/#section", true],
+  ];
+
+  for (const [patternType, pattern, url, shouldMatch] of cases) {
+    const yamlConfig = [
+      'version: "1.0"',
+      "pages:",
+      '  - name: "テスト"',
+      `    url_pattern_type: "${patternType}"`,
+      `    url_pattern: ${JSON.stringify(pattern)}`,
+      "    rulesets:",
+      '      - name: "rs"',
+      "        rules:",
+      '          - selector: "a"',
+    ].join("\n");
+
+    const parsed = config.parseAndValidateConfig(yamlConfig);
+    const matches = config.findMatchingPage(parsed.pages, url) !== null;
+    assertEqual(
+      matches,
+      shouldMatch,
+      `trailing slash equivalence (${patternType}): pattern="${pattern}", url="${url}" should match=${shouldMatch}`
+    );
+  }
+
+  // Page ordering: when first page pattern lacks slash and second page has slash,
+  // URL with slash must select first page (pages evaluated in YAML order)
+  const orderedConfig = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "先頭ページ"',
+    '    url_pattern_type: "wildcard"',
+    '    url_pattern: "https://example.com/ordered"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    '  - name: "二番目ページ"',
+    '    url_pattern_type: "wildcard"',
+    '    url_pattern: "https://example.com/ordered/"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "b"',
+  ].join("\n");
+
+  const orderedParsed = config.parseAndValidateConfig(orderedConfig);
+  const selectedPage = config.findMatchingPage(orderedParsed.pages, "https://example.com/ordered/");
+  assertEqual(
+    selectedPage?.name,
+    "先頭ページ",
+    "URL with slash must select first page when pages evaluated in order and both could match via slash equivalence"
+  );
+});
+
 test("config: resolveSelectedRuleset は保存名一致を優先し未記録・削除時は先頭へフォールバックする", () => {
   const { config } = createConfigEnv(jsyaml);
   const parsed = config.parseAndValidateConfig(
