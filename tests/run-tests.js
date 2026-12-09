@@ -2032,7 +2032,7 @@ test("config: trailing slash equivalence for URL matching", () => {
       "pages:",
       '  - name: "テスト"',
       `    url_pattern_type: "${patternType}"`,
-      `    url_pattern: "${pattern}"`,
+      `    url_pattern: ${JSON.stringify(pattern)}`,
       "    rulesets:",
       '      - name: "rs"',
       "        rules:",
