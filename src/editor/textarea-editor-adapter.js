@@ -34,6 +34,7 @@
 
     const subscribers = new Set();
     let currentReadOnly = Boolean(readOnly);
+    let currentDiagnostics = [];
     let destroyed = false;
 
     const mediaQuery =
@@ -116,6 +117,35 @@
         }
         currentReadOnly = Boolean(nextReadOnly);
         applyReadOnlyState(container, currentReadOnly);
+      },
+
+      setDiagnostics(diagnostics = []) {
+        if (destroyed) {
+          return;
+        }
+        const textLength = typeof container.value === "string" ? container.value.length : 0;
+        currentDiagnostics = Array.isArray(diagnostics)
+          ? diagnostics.map((diag) => {
+              const rawFrom = Number.isFinite(diag && diag.from) ? diag.from : 0;
+              const rawTo = Number.isFinite(diag && diag.to) ? diag.to : rawFrom;
+              const from = Math.max(0, Math.min(rawFrom, textLength));
+              const to = Math.max(from, Math.min(rawTo, textLength));
+              return {
+                from,
+                to,
+                line: diag && Number.isFinite(diag.line) ? diag.line : 1,
+                col: diag && Number.isFinite(diag.col) ? diag.col : 1,
+                severity: diag && diag.severity === "warning" ? "warning" : "error",
+                message: String((diag && diag.message) || ""),
+                instancePath: (diag && diag.instancePath) || "",
+                source: (diag && diag.source) || "schema",
+              };
+            })
+          : [];
+      },
+
+      getDiagnostics() {
+        return currentDiagnostics.slice();
       },
 
       subscribe(onUserEdit) {

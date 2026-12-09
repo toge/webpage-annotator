@@ -34,6 +34,7 @@
 
   const {
     DEFAULT_YAML,
+    diagnoseConfig,
     parseAndValidateConfig,
     normalizeUrlKey,
     findMatchingPage,
@@ -49,6 +50,7 @@
   const editorLabelEl = document.getElementById("yaml-editor-label");
   const editorContainer =
     document.getElementById("yaml-editor") || document.getElementById("yaml-input");
+  const diagnosticsSummaryEl = document.getElementById("diagnostics-summary");
   const applyBtn = document.getElementById("apply-btn");
   const clearBtn = document.getElementById("clear-btn");
   const statusBox = document.getElementById("status-message");
@@ -77,6 +79,8 @@
   let storageState = STORAGE_STATE_LOADING;
   let editorLoadFailed = false;
   let editorLoadErrorMessage = "";
+  let validationLoadFailed = false;
+  let validationLoadErrorMessage = "";
   let isEditorReadOnly = true;
   let isMigrationPending = false;
   let legacyMigrationHandled = false;
@@ -87,6 +91,7 @@
 
   let currentConfig = null;
   let currentYamlError = null;
+  let currentDiagnostics = [];
   let currentTabId = null;
   let currentTabUrl = null;
   let currentTabStatus = null;
@@ -380,17 +385,36 @@
 
   const createReadOnlyFallbackAdapter = (container) => {
     applyContainerReadOnlyFallback(container, true);
+    let diagnostics = [];
     return {
       getValue: () => "",
       setValue: () => {},
       setReadOnly: () => {
         applyContainerReadOnlyFallback(container, true);
       },
+      setDiagnostics: (nextDiagnostics = []) => {
+        diagnostics = Array.isArray(nextDiagnostics) ? nextDiagnostics.slice() : [];
+      },
+      getDiagnostics: () => diagnostics.slice(),
       subscribe: () => () => {},
       focus: () => {},
       destroy: () => {},
     };
   };
+
+  const validationApi =
+    typeof window !== "undefined" ? window.__webpageAnnotatorValidation : null;
+  if (
+    !validationApi ||
+    !validationApi.yaml ||
+    typeof validationApi.validateSchema !== "function" ||
+    typeof validationApi.validateCssSelector !== "function" ||
+    typeof diagnoseConfig !== "function"
+  ) {
+    validationLoadFailed = true;
+    validationLoadErrorMessage =
+      "YAML検証モジュールの読み込みに失敗しました。拡張機能を再読み込みしてください。";
+  }
 
   let handleApplyRef = null;
   let editor = null;
@@ -411,7 +435,7 @@
         initialValue: "",
         readOnly: true,
         onApplyShortcut: () => {
-          if (isBusy || !isEditingAllowed()) {
+          if (!canApply()) {
             return;
           }
           if (typeof handleApplyRef === "function") {
@@ -437,18 +461,93 @@
     editor.setValue(value, { emit: false });
   };
 
+  const setEditorDiagnosticsSafe = (diagnostics) => {
+    if (editor && typeof editor.setDiagnostics === "function") {
+      editor.setDiagnostics(diagnostics);
+    }
+  };
+
+  const renderDiagnosticsSummary = (diagnostics) => {
+    if (!diagnosticsSummaryEl) {
+      return;
+    }
+    const list = Array.isArray(diagnostics) ? diagnostics : [];
+    while (diagnosticsSummaryEl.firstChild) {
+      diagnosticsSummaryEl.removeChild(diagnosticsSummaryEl.firstChild);
+    }
+    if (list.length === 0) {
+      diagnosticsSummaryEl.textContent = "";
+      diagnosticsSummaryEl.className = "diagnostics-summary";
+      if (diagnosticsSummaryEl.dataset) {
+        diagnosticsSummaryEl.dataset.errorCount = "0";
+        diagnosticsSummaryEl.dataset.warningCount = "0";
+      }
+      return;
+    }
+
+    const errorCount = list.filter((d) => d.severity === "error").length;
+    const warningCount = list.filter((d) => d.severity === "warning").length;
+    const countParts = [];
+    if (errorCount > 0) {
+      countParts.push(`エラー ${errorCount} 件`);
+    }
+    if (warningCount > 0) {
+      countParts.push(`警告 ${warningCount} 件`);
+    }
+    const headerText = `診断結果: ${countParts.join(" / ")}`;
+
+    const headerEl = document.createElement("div");
+    headerEl.className = "diagnostics-summary-header";
+    headerEl.textContent = headerText;
+
+    const listEl = document.createElement("ul");
+    listEl.className = "diagnostics-list";
+    for (const diag of list) {
+      const severityLabel = diag.severity === "warning" ? "警告" : "エラー";
+      const lineNum = Number.isFinite(diag.line) ? diag.line : 1;
+      const colNum = Number.isFinite(diag.col) ? diag.col : 1;
+      const itemText = `行 ${lineNum}:${colNum} [${severityLabel}] ${diag.message}`;
+
+      const itemEl = document.createElement("li");
+      itemEl.className = `diagnostics-item ${diag.severity === "warning" ? "warning" : "error"}`;
+      itemEl.textContent = itemText;
+      listEl.appendChild(itemEl);
+    }
+
+    diagnosticsSummaryEl.appendChild(headerEl);
+    diagnosticsSummaryEl.appendChild(listEl);
+    if (diagnosticsSummaryEl.dataset) {
+      diagnosticsSummaryEl.dataset.errorCount = String(errorCount);
+      diagnosticsSummaryEl.dataset.warningCount = String(warningCount);
+    }
+    diagnosticsSummaryEl.className = `diagnostics-summary visible ${
+      errorCount > 0 ? "has-error" : "warning-only"
+    }`;
+  };
+
+  const isBundleLoadFailed = () => editorLoadFailed || validationLoadFailed;
+
   const isEditingAllowed = () =>
-    !editorLoadFailed && storageState === STORAGE_STATE_READY && !isMigrationPending;
+    !isBundleLoadFailed() && storageState === STORAGE_STATE_READY && !isMigrationPending;
+
+  const hasDiagnosticErrors = () =>
+    Boolean(currentYamlError) || currentDiagnostics.some((d) => d.severity === "error");
+
+  const canAutoSave = () =>
+    isEditingAllowed() && !isBusy && !hasExternalYamlConflict && !hasDiagnosticErrors();
+
+  const canApply = () =>
+    isEditingAllowed() && !isBusy && !hasExternalYamlConflict && !hasDiagnosticErrors();
 
   const isCurrentYamlValidForOverwrite = () => {
-    if (editorLoadFailed || isMigrationPending) {
+    if (isBundleLoadFailed() || isMigrationPending) {
       return false;
     }
     const value = getEditorValue();
     if (typeof value !== "string" || !value.trim()) {
       return false;
     }
-    if (currentYamlError || !currentConfig) {
+    if (hasDiagnosticErrors() || !currentConfig) {
       return false;
     }
     return true;
@@ -456,24 +555,26 @@
 
   const syncControlStates = () => {
     const editable = isEditingAllowed();
+    const bundleFailed = isBundleLoadFailed();
+    const applyAllowed = canApply();
     isEditorReadOnly = !editable || isBusy;
     editor.setReadOnly(isEditorReadOnly);
-    applyBtn.disabled = !editable || isBusy;
+    applyBtn.disabled = !applyAllowed;
     clearBtn.disabled = !editable || isBusy;
     rulesetSelect.disabled =
-      !editable || isBusy || !currentMatchedPage || Boolean(currentYamlError) || !currentSelectedRuleset;
+      !applyAllowed || !currentMatchedPage || !currentSelectedRuleset;
 
-    setButtonDisabled(retryLoadBtn, editorLoadFailed || isBusy);
-    setButtonDisabled(resetDefaultBtn, editorLoadFailed || isBusy);
-    setButtonDisabled(confirmResetBtn, editorLoadFailed || isBusy);
-    setButtonDisabled(cancelResetBtn, editorLoadFailed || isBusy);
-    setButtonDisabled(migrateLegacyBtn, editorLoadFailed || isBusy || hasExternalYamlConflict);
-    setButtonDisabled(exportLegacyBtn, editorLoadFailed || isBusy);
-    setButtonDisabled(dismissLegacyBtn, editorLoadFailed || isBusy);
-    setButtonDisabled(reloadLatestBtn, editorLoadFailed || isBusy);
+    setButtonDisabled(retryLoadBtn, bundleFailed || isBusy);
+    setButtonDisabled(resetDefaultBtn, bundleFailed || isBusy);
+    setButtonDisabled(confirmResetBtn, bundleFailed || isBusy);
+    setButtonDisabled(cancelResetBtn, bundleFailed || isBusy);
+    setButtonDisabled(migrateLegacyBtn, bundleFailed || isBusy || hasExternalYamlConflict);
+    setButtonDisabled(exportLegacyBtn, bundleFailed || isBusy);
+    setButtonDisabled(dismissLegacyBtn, bundleFailed || isBusy);
+    setButtonDisabled(reloadLatestBtn, bundleFailed || isBusy);
     setButtonDisabled(
       overwriteYamlBtn,
-      editorLoadFailed || isBusy || !hasExternalYamlConflict || !isCurrentYamlValidForOverwrite()
+      bundleFailed || isBusy || !hasExternalYamlConflict || !isCurrentYamlValidForOverwrite()
     );
   };
 
@@ -675,14 +776,46 @@
 
   const syncConfigFromText = (yamlText, { showParseError = false } = {}) => {
     try {
-      currentConfig = parseAndValidateConfig(yamlText);
-      currentYamlError = null;
-      clearError("yaml");
+      const diagnosis = diagnoseConfig(yamlText);
+      currentDiagnostics = Array.isArray(diagnosis.diagnostics) ? diagnosis.diagnostics : [];
+      setEditorDiagnosticsSafe(currentDiagnostics);
+      renderDiagnosticsSummary(currentDiagnostics);
+
+      if (diagnosis.ok) {
+        currentConfig = diagnosis.config;
+        currentYamlError = null;
+        clearError("yaml");
+        updateSelectionUi();
+        return currentConfig;
+      }
+
+      currentConfig = null;
+      currentYamlError =
+        diagnosis.errors[0] && diagnosis.errors[0].message
+          ? diagnosis.errors[0].message
+          : "YAMLの検証に失敗しました。";
       updateSelectionUi();
-      return currentConfig;
+      if (showParseError) {
+        showError(currentYamlError, "yaml");
+      }
+      return null;
     } catch (error) {
       currentConfig = null;
       currentYamlError = error && error.message ? error.message : String(error);
+      currentDiagnostics = [
+        {
+          severity: "error",
+          from: 0,
+          to: typeof yamlText === "string" && yamlText.length > 0 ? 1 : 0,
+          line: 1,
+          col: 1,
+          message: currentYamlError,
+          instancePath: "",
+          source: "syntax",
+        },
+      ];
+      setEditorDiagnosticsSafe(currentDiagnostics);
+      renderDiagnosticsSummary(currentDiagnostics);
       updateSelectionUi();
       if (showParseError) {
         showError(currentYamlError, "yaml");
@@ -3585,14 +3718,20 @@
       executeLocalStorageFallback,
       getLastExportedLegacyJson: () => lastExportedLegacyJson,
       getEditorAdapter: () => editor,
+      getDiagnostics: () => currentDiagnostics.slice(),
+      canAutoSave,
+      canApply,
+      isEditingAllowed,
       getStateSnapshot: () => ({
         storageState,
         editorLoadFailed,
+        validationLoadFailed,
         isEditorReadOnly,
         isMigrationPending,
         legacyMigrationHandled,
         legacyUnmigratedKeys: [...legacyUnmigratedKeys],
         hasExternalYamlConflict,
+        hasDiagnosticErrors: hasDiagnosticErrors(),
         knownYamlRevision,
         knownStorageGeneration,
         currentTabId,
@@ -3602,9 +3741,9 @@
     };
   }
 
-  if (editorLoadFailed) {
+  if (editorLoadFailed || validationLoadFailed) {
     syncControlStates();
-    showError(editorLoadErrorMessage, "editor");
+    showError(editorLoadFailed ? editorLoadErrorMessage : validationLoadErrorMessage, "editor");
   } else {
     restoreInitialState();
   }

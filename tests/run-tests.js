@@ -216,15 +216,40 @@ const loadJsYaml = () => {
   return jsyaml;
 };
 
-const createConfigEnv = (jsyaml) => {
+let cachedValidationBundle = null;
+const loadValidationBundle = () => {
+  if (cachedValidationBundle) {
+    return cachedValidationBundle;
+  }
+  const source = readTextFile("lib/validation.bundle.js");
+  const sandboxGlobal = {};
+  const fn = new Function("globalThis", "window", "self", `${source}\nreturn globalThis.__webpageAnnotatorValidation;`);
+  const bundle = fn(sandboxGlobal, undefined, sandboxGlobal);
+  if (!bundle || !bundle.yaml || typeof bundle.validateSchema !== "function") {
+    throw new Error("validation.bundle.js のロードに失敗しました");
+  }
+  cachedValidationBundle = bundle;
+  return bundle;
+};
+
+const createConfigEnv = (jsyaml, options = {}) => {
   const mockWindow = { jsyaml };
-  const mockDocument = {
-    createDocumentFragment: () => new MockDocumentFragment(),
-    createElement: (tag) => new MockElement(tag),
-  };
-  const mockCSS = {
-    supports: (_prop, value) => /^#[0-9a-fA-F]{3,6}$/.test(value) || value === "red" || value === "blue",
-  };
+  if (options.disableValidationBundle !== true) {
+    mockWindow.__webpageAnnotatorValidation = options.validationBundle || loadValidationBundle();
+  }
+  const mockDocument =
+    options.document !== undefined
+      ? options.document
+      : {
+          createDocumentFragment: () => new MockDocumentFragment(),
+          createElement: (tag) => new MockElement(tag),
+        };
+  const mockCSS =
+    options.CSS !== undefined
+      ? options.CSS
+      : {
+          supports: (_prop, value) => /^#[0-9a-fA-F]{3,6}$/.test(value) || value === "red" || value === "blue",
+        };
 
   const source = readTextFile("config.js");
   const fn = new Function("window", "document", "CSS", source);
@@ -333,6 +358,11 @@ const createSharedStorageHub = (options = {}) => {
         const normalized = String(relPath).replace(/^\.\//, "");
         if (normalized === "lib/js-yaml.min.js") {
           bgGlobal.jsyaml = options.jsyaml || jsyaml;
+        } else if (normalized === "lib/validation.bundle.js") {
+          if (options.disableValidationBundle !== true) {
+            bgGlobal.__webpageAnnotatorValidation =
+              options.validationBundle || loadValidationBundle();
+          }
         } else {
           const scriptSource = readTextFile(normalized);
           const scriptFn = new Function("globalThis", "self", scriptSource);
@@ -392,6 +422,7 @@ const createSidepanelEnv = (
     "ruleset-select": new MockElement("select", { id: "ruleset-select", connected: true }),
     "yaml-editor-label": new MockElement("div", { id: "yaml-editor-label", connected: true }),
     "yaml-input": new MockElement("textarea", { id: "yaml-input", connected: true }),
+    "diagnostics-summary": new MockElement("section", { id: "diagnostics-summary", connected: true }),
     "apply-btn": new MockElement("button", { id: "apply-btn", connected: true }),
     "clear-btn": new MockElement("button", { id: "clear-btn", connected: true }),
     "status-message": new MockElement("div", { id: "status-message", connected: true }),
@@ -623,6 +654,10 @@ const createSidepanelEnv = (
       },
       onCommitted: webNavigationEvents.onCommitted,
     };
+  }
+
+  if (options.disableValidationBundle !== true) {
+    mockWindow.__webpageAnnotatorValidation = options.validationBundle || loadValidationBundle();
   }
 
   const configSource = readTextFile("config.js");
@@ -10109,6 +10144,622 @@ test("sidepanel: Ctrl+Enter / Cmd+Enter で描画適用が発火し、ラベル�
   flushMicrotasks();
   flushMicrotasks();
   assertEqual(sentMessages.length, 2, "Cmd+Enter でも描画適用が実行されるべき");
+});
+
+// --- Issue #5: JSON Schema・位置付き YAML AST・共有セレクタ検証・リアルタイム診断 ---
+
+test("validation: lib/validation.bundle.js と sidepanel.html / background.js が MV3 CSP 準拠でローカルバンドル構成である", () => {
+  const validationBundleSrc = readTextFile("lib/validation.bundle.js");
+  const editorBundleSrc = readTextFile("lib/sidepanel-editor.bundle.js");
+  const sidepanelHtml = readTextFile("sidepanel.html");
+  const backgroundSrc = readTextFile("background.js");
+  const schemaRaw = readTextFile("schema.json");
+  const schemaObj = JSON.parse(schemaRaw);
+
+  assertEqual(schemaObj.additionalProperties, false, "schema.json ルートは additionalProperties: false であるべき");
+  assertEqual(schemaObj.$defs.page.additionalProperties, false, "page は additionalProperties: false であるべき");
+  assertEqual(schemaObj.$defs.ruleset.additionalProperties, false, "ruleset は additionalProperties: false であるべき");
+  assertEqual(schemaObj.$defs.ruleEntry.then.additionalProperties, false, "rule object は additionalProperties: false であるべき");
+
+  assertEqual(/\beval\s*\(/.test(validationBundleSrc), false, "validation.bundle.js に eval() を含まないべき");
+  assertEqual(/\bnew\s+Function\s*\(/.test(validationBundleSrc), false, "validation.bundle.js に new Function() を含まないべき");
+  assertEqual(/\beval\s*\(/.test(editorBundleSrc), false, "sidepanel-editor.bundle.js に eval() を含まないべき");
+  assertEqual(/\bnew\s+Function\s*\(/.test(editorBundleSrc), false, "sidepanel-editor.bundle.js に new Function() を含まないべき");
+
+  const validationScriptIdx = sidepanelHtml.indexOf('<script src="lib/validation.bundle.js"></script>');
+  const configScriptIdx = sidepanelHtml.indexOf('<script src="config.js"></script>');
+  assertEqual(validationScriptIdx >= 0, true, "sidepanel.html は lib/validation.bundle.js を読み込むべき");
+  assertEqual(
+    validationScriptIdx < configScriptIdx,
+    true,
+    "sidepanel.html は config.js より前に lib/validation.bundle.js を読み込むべき"
+  );
+  assertEqual(
+    sidepanelHtml.includes("js-yaml.min.js"),
+    false,
+    "sidepanel.html は旧 js-yaml.min.js に依存しないべき"
+  );
+  assertEqual(
+    backgroundSrc.includes('importScripts("lib/validation.bundle.js")'),
+    true,
+    "background.js は lib/validation.bundle.js を importScripts で読み込むべき"
+  );
+});
+
+test("validation: bundle 欠落時は worker で STORAGE_ERROR・sidepanel で読み取り専用＋明示エラーになる", () => {
+  // 1) background worker で validation bundle 欠落時
+  const hub = createSharedStorageHub({ disableValidationBundle: true });
+  let bgRes = null;
+  hub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: MULTI_PAGE_YAML,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    })
+    .then((r) => {
+      bgRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(bgRes && bgRes.ok, false, "validation bundle 欠落時は保存を拒否するべき");
+  assertEqual(bgRes && bgRes.code, "STORAGE_ERROR", "validation bundle 欠落時は STORAGE_ERROR であるべき");
+  assertEqual(hub.storageSets.length, 0, "validation bundle 欠落時はストレージへ書き込まないべき");
+
+  // 2) sidepanel で validation bundle 欠落時
+  const sentMessages = [];
+  const env = createSidepanelEnv(jsyaml, sentMessages, undefined, {
+    tabUrl: "http://localhost/area",
+    disableValidationBundle: true,
+  });
+  flushMicrotasks();
+  assertEqual(env.sidepanel.getStateSnapshot().validationLoadFailed, true, "validationLoadFailed が true であるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, true, "エディタは読み取り専用になるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "描画適用ボタンは無効化されるべき");
+  assertEqual(
+    env.elements["error-message"].textContent.includes("YAML検証モジュール"),
+    true,
+    "明示的な読み込みエラーが表示されるべき"
+  );
+});
+
+test("validation: schema.json と diagnoseConfig が未知キー・複数エラー・警告を同時検出し正確な範囲を返す", () => {
+  const { config } = createConfigEnv(jsyaml);
+  const yamlText = [
+    'version: "1.0"',
+    "unknownRootKey: 1",
+    "pages:",
+    '  - name: "対象ページ"',
+    '    url_pattern_type: "regex"',
+    '    url_pattern: "[unclosed"',
+    "    rouned: true",
+    "    fontSize: 9007199254740992",
+    "    rulesets:",
+    '      - name: "重複セット"',
+    "        extraRsKey: true",
+    "        rules:",
+    '          - selector: "a"',
+    "            pading: 4",
+    '            color: "not-a-color"',
+    "            padding: -2",
+    '          - selector: "div >>> p"',
+    '      - name: "重複セット"',
+    "        rules:",
+    '          - selector: "button"',
+  ].join("\n");
+
+  const diag = config.diagnoseConfig(yamlText);
+  assertEqual(diag.ok, false, "エラーがあるため ok は false であるべき");
+
+  const errorMessages = diag.errors.map((d) => d.message);
+  const warningMessages = diag.warnings.map((d) => d.message);
+
+  // 未知キーが 4 階層すべて同時に検出される
+  for (const unknownKey of ["unknownRootKey", "rouned", "extraRsKey", "pading"]) {
+    const found = diag.errors.find((d) => d.message.includes(`未定義のキー '${unknownKey}'`));
+    assertEqual(Boolean(found), true, `未定義キー '${unknownKey}' がエラーとして検出されるべき`);
+    assertEqual(
+      yamlText.slice(found.from, found.to),
+      unknownKey,
+      `未定義キー '${unknownKey}' の範囲は値ではなくキー自身のトークンを指すべき`
+    );
+  }
+
+  // 安全整数上限超 (MAX_SAFE_INTEGER + 1)
+  const fontSizeErr = diag.errors.find((d) => d.message.includes("'fontSize'"));
+  assertEqual(Boolean(fontSizeErr), true, "MAX_SAFE_INTEGER + 1 の fontSize がエラー検出されるべき");
+  assertEqual(
+    yamlText.slice(fontSizeErr.from, fontSizeErr.to),
+    "9007199254740992",
+    "fontSize エラー範囲は該当値トークンを指すべき"
+  );
+
+  // 意味検証エラー: 不正正規表現 + ルールセット名重複
+  assertEqual(
+    errorMessages.some((m) => m.includes("正規表現が不正")),
+    true,
+    "不正な regex url_pattern も同時に検出されるべき"
+  );
+  assertEqual(
+    errorMessages.some((m) => m.includes('ルールセット名 "重複セット" が重複しています')),
+    true,
+    "ルールセット名重複も同時に検出されるべき"
+  );
+
+  // 警告: 不正セレクタ + 不正色 + 負の padding（schema error ではなく warning）
+  assertEqual(
+    warningMessages.some((m) => m.includes("不正なCSSセレクタ")),
+    true,
+    "不正セレクタ警告も同時に収集されるべき"
+  );
+  assertEqual(
+    warningMessages.some((m) => m.includes("不正な色")),
+    true,
+    "不正色警告も同時に収集されるべき"
+  );
+  assertEqual(
+    warningMessages.some((m) => m.includes("不正な padding")),
+    true,
+    "不正 padding 警告も同時に収集されるべき"
+  );
+});
+
+test("validation: 位置マッピング（空文書 [0,0]・required 親範囲・CRLF・Unicode・anchor/merge/alias・重複キー・複数文書・alias上限）", () => {
+  const { config } = createConfigEnv(jsyaml);
+
+  // 1) 空文書は [0, 0] point diagnostic
+  const emptyDiag = config.diagnoseConfig("");
+  assertEqual(emptyDiag.ok, false, "空文書はエラーであるべき");
+  assertEqual(emptyDiag.errors.length, 1, "空文書エラーは1件であるべき");
+  assertEqual(emptyDiag.errors[0].from, 0, "空文書 from は 0");
+  assertEqual(emptyDiag.errors[0].to, 0, "空文書 to は 0");
+  assertEqual(emptyDiag.errors[0].line, 1, "空文書 line は 1");
+  assertEqual(emptyDiag.errors[0].col, 1, "空文書 col は 1");
+
+  // 2) 非空文書は必ず non-zero-width 範囲（CRLF・日本語 Unicode 含む）
+  const crlfUnicodeYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "日本語ページ名"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "日本語ルールセット"',
+    "        rules:",
+    '          - selector: "a"',
+    "            タイポキー: 123",
+  ].join("\r\n");
+  const crlfDiag = config.diagnoseConfig(crlfUnicodeYaml);
+  assertEqual(crlfDiag.ok, false, "CRLF+Unicode の未知キーはエラーであるべき");
+  const typoErr = crlfDiag.errors.find((d) => d.message.includes("タイポキー"));
+  assertEqual(Boolean(typoErr), true, "日本語未知キーが検出されるべき");
+  assertEqual(typoErr.line, 9, "CRLF 改行でも行番号が 9 になるべき");
+  assertEqual(typoErr.col, 13, "列番号が 13 になるべき");
+  assertEqual(
+    crlfUnicodeYaml.slice(typoErr.from, typoErr.to),
+    "タイポキー",
+    "CRLF+Unicode 環境でも文字オフセットがキーを正確に切り出せるべき"
+  );
+
+  // 3) required 欠落は親オブジェクト範囲を指す
+  const missingReqYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "url欠落ページ"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+  const missingReqDiag = config.diagnoseConfig(missingReqYaml);
+  assertEqual(missingReqDiag.ok, false, "url_pattern 欠落はエラーであるべき");
+  const reqErr = missingReqDiag.errors.find((d) => d.message.includes("'url_pattern'"));
+  assertEqual(Boolean(reqErr), true, "url_pattern 必須エラーが検出されるべき");
+  assertEqual(reqErr.line, 3, "required エラーは親 page オブジェクト開始行を指すべき");
+  assertEqual(reqErr.to > reqErr.from, true, "非空文書エラーは non-zero-width であるべき");
+
+  // 4) anchor / merge key (<<) 経由のプロパティ検証と位置解決
+  const mergeYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - &base_page',
+    '    name: "基準ページ"',
+    '    url_pattern: "*"',
+    "    fontSize: 14",
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    "  - <<: *base_page",
+    '    name: "派生ページ"',
+  ].join("\n");
+  const mergeDiag = config.diagnoseConfig(mergeYaml);
+  assertEqual(mergeDiag.ok, true, "有効な anchor / merge key は受理されるべき");
+  assertEqual(mergeDiag.config.pages.length, 2, "merge で2ページが解決されるべき");
+  assertEqual(mergeDiag.config.pages[1].fontSize, 14, "merge 元の fontSize が継承されるべき");
+
+  // 5) 重複キー拒否
+  const dupKeyYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "A"',
+    '    name: "B"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+  const dupDiag = config.diagnoseConfig(dupKeyYaml);
+  assertEqual(dupDiag.ok, false, "重複キーはエラーになるべき");
+
+  // 6) 複数ドキュメント拒否
+  const multiDocYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "A"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a"',
+    "---",
+    'version: "1.0"',
+  ].join("\n");
+  const multiDocDiag = config.diagnoseConfig(multiDocYaml);
+  assertEqual(multiDocDiag.ok, false, "複数ドキュメント YAML はエラーになるべき");
+  assertEqual(
+    multiDocDiag.errors.some((d) => d.message.includes("複数のYAMLドキュメント")),
+    true,
+    "複数ドキュメントエラーメッセージが返るべき"
+  );
+
+  // 7) alias 展開上限 (>100) 拒否
+  const aliasBombYaml = [
+    "a: &a [1, 1, 1, 1, 1]",
+    "b: &b [*a, *a, *a, *a, *a]",
+    "c: &c [*b, *b, *b, *b, *b]",
+    "d: &d [*c, *c, *c, *c, *c]",
+    'version: "1.0"',
+  ].join("\n");
+  const bombDiag = config.diagnoseConfig(aliasBombYaml);
+  assertEqual(bombDiag.ok, false, "過剰な alias 展開は maxAliasCount で拒否されるべき");
+});
+
+test("validation: yaml パッケージ移行のパーサ差分互換（anchor / merge / timestamp / duplicate / multi-doc / malformed）", () => {
+  const bundle = loadValidationBundle();
+  const parseNew = (src) => {
+    const docs = bundle.yaml.parseAllDocuments(src, {
+      version: "1.2",
+      merge: true,
+      customTags: ["timestamp"],
+      uniqueKeys: true,
+    });
+    if (docs.length > 1) {
+      throw new Error("multi-doc");
+    }
+    if (docs[0].errors.length > 0) {
+      throw new Error(docs[0].errors[0].message);
+    }
+    return docs[0].toJS({ maxAliasCount: 100 });
+  };
+
+  const fixtures = [
+    ["anchor+merge", "base: &b\n  x: 1\nchild:\n  <<: *b\n  y: 2\n", true],
+    ["timestamp", "ts: 2026-12-09T00:00:00Z\n", true],
+    ["duplicate key", "a: 1\na: 2\n", false],
+    ["multi-doc", "a: 1\n---\nb: 2\n", false],
+    ["malformed YAML", "a: [1, 2\n", false],
+  ];
+
+  for (const [label, src, expectValid] of fixtures) {
+    let oldOk = true;
+    let oldVal = null;
+    try {
+      oldVal = jsyaml.load(src);
+    } catch (_e) {
+      oldOk = false;
+    }
+    let newOk = true;
+    let newVal = null;
+    try {
+      newVal = parseNew(src);
+    } catch (_e) {
+      newOk = false;
+    }
+    assertEqual(oldOk, expectValid, `js-yaml (${label}) の受理結果`);
+    assertEqual(newOk, expectValid, `yaml (${label}) の受理結果が js-yaml と一致するべき`);
+    if (expectValid && label === "timestamp") {
+      assertEqual(newVal.ts instanceof Date, true, "timestamp タグが Date として解釈されるべき");
+      assertEqual(
+        newVal.ts.toISOString(),
+        oldVal.ts.toISOString(),
+        "timestamp の解釈結果が js-yaml と一致するべき"
+      );
+    }
+    if (expectValid && label === "anchor+merge") {
+      assertDeepEqual(newVal.child, oldVal.child, "anchor/merge の展開結果が js-yaml と一致するべき");
+    }
+  }
+});
+
+test("validation: 共有 CSS セレクタ検証・DOM 互換警告・worker と sidepanel の保存判定同値性", () => {
+  const bundle = loadValidationBundle();
+
+  const validSelectors = [
+    "a",
+    "button, input[type='submit']",
+    "div:has(> a)",
+    ":is(.a, .b)",
+    ":where(h1, h2)",
+    "li:nth-child(2n+1 of .item)",
+    "input:not(:disabled)",
+    "a::after",
+  ];
+  for (const sel of validSelectors) {
+    assertEqual(bundle.validateCssSelector(sel).valid, true, `有効なセレクタ "${sel}" が受理されるべき`);
+  }
+
+  const invalidSelectors = [
+    "",
+    "a,",
+    ",a",
+    "a, , b",
+    "div >>> p",
+    "div > > p",
+    ":unknown-pseudo",
+    "::unknown-element",
+    ":is()",
+    ":not()",
+    ":nth-child(foo)",
+    ":has(:has(a))",
+    ":hover(a)",
+    "[unclosed",
+    `${"a".repeat(4097)}`,
+    `${":is(".repeat(33)}a${")".repeat(33)}`,
+  ];
+  for (const sel of invalidSelectors) {
+    assertEqual(
+      bundle.validateCssSelector(sel).valid,
+      false,
+      `不正なセレクタ (${sel.slice(0, 30)}) が拒否されるべき`
+    );
+  }
+
+  // Worker は globalThis.jsyaml 不在でも validation.bundle.js で全保存経路を検証し、
+  // 全セレクタ不正（末尾カンマ・未知 pseudo 等）を拒否する
+  const allInvalidSelectorYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "不正セレクタのみ"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "a,"',
+    '          - selector: "button:unknown-pseudo"',
+  ].join("\n");
+
+  const workerHub = createSharedStorageHub({ jsyaml: undefined });
+  for (const msg of [
+    {
+      type: "STORAGE_UPDATE_YAML",
+      yaml: allInvalidSelectorYaml,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    },
+    {
+      type: "STORAGE_FORCE_OVERWRITE_YAML",
+      yaml: allInvalidSelectorYaml,
+    },
+    {
+      type: "STORAGE_RESET_DEFAULT",
+      yaml: allInvalidSelectorYaml,
+    },
+    {
+      type: "STORAGE_DISMISS_LEGACY",
+      defaultYaml: allInvalidSelectorYaml,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    },
+  ]) {
+    let res = null;
+    workerHub.background.handleStorageMessage(msg).then((r) => {
+      res = r;
+    });
+    flushMicrotasks();
+    assertEqual(res && res.ok, false, `worker ${msg.type} は全セレクタ不正 YAML を拒否するべき`);
+    assertEqual(res && res.code, "INVALID_YAML", `worker ${msg.type} は INVALID_YAML を返すべき`);
+  }
+  assertEqual(workerHub.storageSets.length, 0, "全セレクタ不正 YAML は一度も保存されないべき");
+
+  // sidepanel と worker の保存判定同値（DOM が拒否しても共有 validator が有効なら保存を分岐させず互換性警告のみ表示）
+  const strictDom = {
+    createDocumentFragment: () => ({
+      querySelector: (sel) => {
+        if (sel === "div:has(> a)") {
+          throw new Error("Simulated older DOM rejection");
+        }
+        return null;
+      },
+    }),
+    createElement: (tag) => new MockElement(tag),
+  };
+  const compatYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "互換テスト"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "rs"',
+    "        rules:",
+    '          - selector: "div:has(> a)"',
+  ].join("\n");
+  const { config: sidepanelConfig } = createConfigEnv(jsyaml, { document: strictDom });
+  const sidepanelDiag = sidepanelConfig.diagnoseConfig(compatYaml);
+  assertEqual(sidepanelDiag.ok, true, "DOM 互換差異だけでは保存判定を worker と分岐させないべき");
+  assertEqual(sidepanelDiag.config.pages[0].rulesets[0].rules.length, 1, "有効ルール件数は worker と一致するべき");
+  assertEqual(
+    sidepanelDiag.warnings.some((w) => w.source === "compat" && w.message.includes("互換性警告")),
+    true,
+    "DOM 拒否時はユーザーへ互換性警告を返すべき"
+  );
+
+  let workerCompatRes = null;
+  workerHub.background
+    .handleStorageMessage({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: compatYaml,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    })
+    .then((r) => {
+      workerCompatRes = r;
+    });
+  flushMicrotasks();
+  assertEqual(workerCompatRes && workerCompatRes.ok, true, "worker も同じ YAML を保存許可するべき");
+});
+
+test("sidepanel: リアルタイム診断でエラー時は保存/適用ブロック・警告のみは許可しエディタ診断とサマリーを更新する", () => {
+  const sentMessages = [];
+  const validYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "初期ページ"',
+    '    url_pattern: "http://*/area"',
+    "    rulesets:",
+    '      - name: "基本"',
+    "        rules:",
+    '          - selector: "a"',
+  ].join("\n");
+
+  const env = createSidepanelEnv(jsyaml, sentMessages, { ok: true, count: 1, warnings: [] }, {
+    tabUrl: "http://localhost/area",
+    storageData: { annotationsYaml: validYaml },
+  });
+  flushMicrotasks();
+
+  // 1) 未知キーを含むエラー YAML -> 200ms 後に自動保存ブロック・apply 無効・エディタ診断・サマリー反映
+  const errorYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "初期ページ"',
+    '    url_pattern: "http://*/area"',
+    "    rouned: true",
+    "    rulesets:",
+    '      - name: "基本"',
+    "        rules:",
+    '          - selector: "a"',
+    "            pading: 4",
+  ].join("\n");
+  env.elements["yaml-input"].value = errorYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.runTimers();
+  flushMicrotasks();
+
+  assertEqual(env.storageData.annotationsYaml, validYaml, "エラー時は直前の正常保存を上書きしないべき");
+  assertEqual(env.sidepanel.canAutoSave(), false, "診断エラー時は自動保存禁止であるべき");
+  assertEqual(env.sidepanel.canApply(), false, "診断エラー時は描画適用禁止であるべき");
+  assertEqual(env.elements["apply-btn"].disabled, true, "診断エラー時は描画適用ボタンが無効化されるべき");
+  assertEqual(env.sidepanel.getStateSnapshot().isEditorReadOnly, false, "診断エラー時もエディタ自体は編集可能であるべき");
+
+  const editorDiags = env.sidepanel.getEditorAdapter().getDiagnostics();
+  assertEqual(editorDiags.length, 2, "2件の未知キー診断がエディタへ渡されるべき");
+  assertEqual(
+    env.elements["diagnostics-summary"].className.includes("visible has-error"),
+    true,
+    "下部サマリーがエラー状態で表示されるべき"
+  );
+  assertEqual(env.elements["diagnostics-summary"].dataset.errorCount, "2", "エラー件数 2 が表示されるべき");
+
+  // Ctrl+Enter も診断エラー時はブロックされる
+  env.elements["yaml-input"].dispatchEvent("keydown", {
+    ctrlKey: true,
+    key: "Enter",
+    preventDefault: () => {},
+  });
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 0, "診断エラー時は Ctrl+Enter でも描画適用しないべき");
+
+  // 2) 警告のみの YAML（不正セレクタ + 有効ルール 1 件）-> 保存・適用を許可しつつ警告診断を表示
+  const warningOnlyYaml = [
+    'version: "1.0"',
+    "pages:",
+    '  - name: "初期ページ"',
+    '    url_pattern: "http://*/area"',
+    "    rulesets:",
+    '      - name: "基本"',
+    "        rules:",
+    '          - selector: "a,"',
+    '          - selector: "button"',
+    '            color: "invalid-color"',
+  ].join("\n");
+  env.elements["yaml-input"].value = warningOnlyYaml;
+  env.elements["yaml-input"].dispatchEvent("input");
+  env.runTimers();
+  flushMicrotasks();
+
+  assertEqual(
+    env.storageData.annotationsYaml,
+    warningOnlyYaml,
+    "警告のみの YAML は自動保存されるべき"
+  );
+  assertEqual(env.sidepanel.canAutoSave(), true, "警告のみなら自動保存許可であるべき");
+  assertEqual(env.sidepanel.canApply(), true, "警告のみなら描画適用許可であるべき");
+  assertEqual(env.elements["apply-btn"].disabled, false, "警告のみなら描画適用ボタンは有効であるべき");
+  assertEqual(
+    env.elements["diagnostics-summary"].className.includes("visible warning-only"),
+    true,
+    "警告のみサマリーが表示されるべき"
+  );
+  assertEqual(env.elements["diagnostics-summary"].dataset.warningCount, "2", "警告件数 2 が表示されるべき");
+
+  // 警告のみなら描画適用も成功する
+  env.elements["apply-btn"].dispatchEvent("click");
+  flushMicrotasks();
+  assertEqual(sentMessages.length, 1, "警告のみの YAML は描画適用できるべき");
+});
+
+test("editor: CodeMirror バンドルが @codemirror/lint の setDiagnostics と空文書 [0,0] 診断を保持できる", () => {
+  const { api: editorBundle } = loadEditorBundleInSandbox();
+  const { EditorState, Compartment, setDiagnostics, forEachDiagnostic, diagnosticCount } =
+    editorBundle._internals;
+
+  const { baseExtensions } = editorBundle.createCodeMirrorExtensions({
+    isDark: false,
+    readOnly: false,
+    readOnlyCompartment: new Compartment(),
+    themeCompartment: new Compartment(),
+    historyCompartment: new Compartment(),
+  });
+
+  // 非空文書での error + warning 診断反映
+  let state = EditorState.create({
+    doc: 'version: "1.0"\nunknownKey: 1\n',
+    extensions: baseExtensions,
+  });
+  state = state.update(
+    setDiagnostics(state, [
+      { from: 15, to: 25, severity: "error", message: "未定義キー" },
+      { from: 0, to: 7, severity: "warning", message: "テスト警告" },
+    ])
+  ).state;
+  assertEqual(diagnosticCount(state), 2, "CodeMirror state に 2 件の診断が登録されるべき");
+  const collected = [];
+  forEachDiagnostic(state, (d) => collected.push({ from: d.from, to: d.to, severity: d.severity }));
+  assertDeepEqual(
+    collected,
+    [
+      { from: 0, to: 7, severity: "warning" },
+      { from: 15, to: 25, severity: "error" },
+    ],
+    "登録された診断範囲と重大度が一致するべき"
+  );
+
+  // 空文書 [0, 0] point diagnostic
+  let emptyState = EditorState.create({ doc: "", extensions: baseExtensions });
+  emptyState = emptyState.update(
+    setDiagnostics(emptyState, [{ from: 0, to: 0, severity: "error", message: "YAMLを入力してください。" }])
+  ).state;
+  assertEqual(diagnosticCount(emptyState), 1, "空文書でも [0,0] point diagnostic が保持されるべき");
 });
 
 let passed = 0;

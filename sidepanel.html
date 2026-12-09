@@ -379,6 +379,55 @@
       border-color: var(--success-border);
       color: var(--success-text);
     }
+
+    .diagnostics-summary {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 140px;
+      overflow-y: auto;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+
+    .diagnostics-summary.visible {
+      display: flex;
+    }
+
+    .diagnostics-summary.has-error {
+      border-color: var(--error-border);
+      background: var(--error-bg);
+    }
+
+    .diagnostics-summary.warning-only {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+
+    .diagnostics-summary-header {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .diagnostics-list {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .diagnostics-item.error {
+      color: var(--error-text);
+    }
+
+    .diagnostics-item.warning {
+      color: var(--warn-text);
+    }
   </style>
 </head>
 <body>
@@ -441,6 +490,7 @@
         <span class="shortcut-hint">Ctrl+Enter で適用</span>
       </div>
       <div id="yaml-editor" class="yaml-editor is-readonly" role="region" aria-labelledby="yaml-editor-label" aria-readonly="true" data-readonly="true"></div>
+      <section id="diagnostics-summary" class="diagnostics-summary" role="region" aria-label="YAML診断サマリー" aria-live="polite"></section>
     </section>
 
     <div class="actions">
@@ -453,7 +503,7 @@
     <div id="error-message" class="message-box" role="alert" aria-live="assertive"></div>
   </main>
 
-  <script src="lib/js-yaml.min.js"></script>
+  <script src="lib/validation.bundle.js"></script>
   <script src="config.js"></script>
   <script src="lib/sidepanel-editor.bundle.js"></script>
   <script src="sidepanel.js"></script>

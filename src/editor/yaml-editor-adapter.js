@@ -67,6 +67,7 @@ export function createYamlEditorAdapter({
   const historyCompartment = new Compartment();
 
   let currentReadOnly = Boolean(readOnly);
+  let currentDiagnostics = [];
   let destroyed = false;
 
   const notifySubscribers = (nextValue) => {
@@ -79,7 +80,7 @@ export function createYamlEditorAdapter({
     typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
   let isDarkTheme = Boolean(mediaQuery && mediaQuery.matches);
 
-  const { baseExtensions, getThemeExtension, getHistoryExtension } = createExtensions({
+  const { baseExtensions, getThemeExtension, getHistoryExtension, applyDiagnostics } = createExtensions({
     isDark: isDarkTheme,
     readOnly: currentReadOnly,
     readOnlyCompartment,
@@ -191,6 +192,36 @@ export function createYamlEditorAdapter({
         ]),
       });
       applyReadOnlyAttributes(container, flag);
+    },
+
+    setDiagnostics(diagnostics = []) {
+      if (destroyed) {
+        return;
+      }
+      const docLength = view.state.doc.length;
+      const normalized = Array.isArray(diagnostics)
+        ? diagnostics.map((diag) => {
+            const rawFrom = Number.isFinite(diag && diag.from) ? diag.from : 0;
+            const rawTo = Number.isFinite(diag && diag.to) ? diag.to : rawFrom;
+            const from = Math.max(0, Math.min(rawFrom, docLength));
+            const to = Math.max(from, Math.min(rawTo, docLength));
+            return {
+              from,
+              to,
+              severity: diag && diag.severity === "warning" ? "warning" : "error",
+              message: String((diag && diag.message) || ""),
+              source: (diag && diag.source) || "schema",
+            };
+          })
+        : [];
+      currentDiagnostics = normalized;
+      if (typeof applyDiagnostics === "function") {
+        applyDiagnostics(view, normalized);
+      }
+    },
+
+    getDiagnostics() {
+      return currentDiagnostics.slice();
     },
 
     subscribe(onUserEdit) {
