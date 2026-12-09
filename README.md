@@ -141,6 +141,7 @@ pages:
 - YAML の構文エラー（重複キー・複数ドキュメント・過剰な alias 展開含む）、`version` が `"1.0"`（または数値 `1`）以外の場合、`pages` / `rulesets` / `rules` の必須・型違反、スキーマ未定義キー、`url_pattern_type` の不正な型・値（`"wildcard"` / `"regex"` 以外）、`url_pattern_type: "regex"` 指定時の不正な正規表現、同一ページ内でのルールセット名重複、`startNumber` / `numberingMode` / `rounded` / `fontSize` / `prefix` / `suffix` / `text` の不正な型・値、または有効ルール 0 件の場合はエラーとして処理を中断します。
 - `url_pattern` / `url_pattern_type` の詳細仕様と破壊的変更:
   - **ハッシュ除外 URL に対する完全一致**: 照合対象は現在のタブ URL からハッシュ（`#` 以降）を除いた URL（スキーム・ホスト・ポート・パス・クエリを含む）であり、パターン全体が先頭から末尾まで一致する場合のみマッチします（内部的に `^(?:<compiled pattern>)$` でアンカー化されます）。ハッシュのみ異なる URL（例: `/area#a` と `/area#b`）は同一 URL として一致し、後続パス（`/area/detail`）・異なるクエリ（`?page=2`）・別 URL のクエリ値内への部分出現（`?next=https://example.com/area`）には誤マッチしません。
+  - **単一の末尾 `/` の有無を無視**: クエリ文字列を持たない URL では、URLまたは `url_pattern` のいずれかにある単一の末尾 `/` の有無を wildcard / regex の双方で同一視します（例: `https://example.com/path` と `https://example.com/path/`）。`http` / `https`、末尾以外のパス、クエリ文字列は引き続き完全一致です。クエリ付き URL（`/path?page=1` と `/path/?page=1`）や、末尾 `//` はこの扱いの対象外です。
   - **`"wildcard"`（既定値 / 未指定・`null` 時）**: `*` のみを特殊文字として扱い、`/` を含む 0 文字以上の任意文字列（正規表現の `.*` 相当）に一致します。`.` や `?` を含むその他の正規表現メタ文字（`. ? + ^ $ ( ) [ ] { } | \`）はすべてリテラル文字として自動エスケープされ、大文字・小文字を区別します。全 URL 一致には `url_pattern: "*"` を使用してください。
   - **`"regex"`**: `url_pattern` を JavaScript の正規表現構文として解釈し、全体を非キャプチャグループ付きで完全一致アンカー化します（`https://a\.example/.*|https://b\.example/.*` のような選択構文や `^...$` 付きパターンでも全体一致として機能します）。全 URL 一致には `url_pattern_type: "regex"` と `url_pattern: ".*"` を指定してください。
   - **破壊的変更（部分一致・旧正規表現既定からの移行）**:
