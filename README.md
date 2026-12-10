@@ -184,6 +184,7 @@ pages:
 | `activeTab` | 現在アクティブなタブの取得 |
 | `scripting` | 対象タブへのオーバーレイ描画スクリプト（`content.js`）の動的注入 |
 | `storage` | 単一 YAML 設定および URL 別直前選択ルールセットのローカル保存・復元（`chrome.storage.local`） |
+| `webNavigation` | メインフレームのページ遷移・再読み込みを検知し、古いタブへの適用/クリアを防止 |
 | `<all_urls>` | 任意の Web ページ上へのオーバーレイ描画 |
 
 ## 制限事項
@@ -226,13 +227,27 @@ gjs tests/run-tests.js
 ├── package-lock.json                     # npm 依存ロックファイル
 ├── background.js                         # サイドパネル制御およびストレージ更新直列化・独立再検証 Service Worker
 ├── sidepanel.html                        # サイドパネル UI の HTML / CSS（CodeMirror コンテナ・診断サマリー配置）
-├── config.js                             # YAML AST 診断・JSON Schema + 意味検証・URL マッチング・ルールセット解決
-├── sidepanel.js                          # ストレージ管理・リアルタイム診断・UI 同期・ルールセット切替・タブ通信
+├── config.js                             # 設定・診断・URL 照合・旧設定移行の公開ファサード（src/config/* を統合）
+├── sidepanel.js                          # サイドパネルのエントリポイント・操作ワークフロー制御（src/sidepanel/* を統合）
 ├── content.js                            # オーバーレイ（枠線・連番バッジ）描画・位置追従・クリア処理
 ├── scripts/
 │   ├── build-sidepanel-editor.mjs        # esbuild によるエディタローカルバンドル生成スクリプト
 │   └── build-validation.mjs              # Ajv standalone + YAML + セレクタ検証のローカルバンドル生成スクリプト
 ├── src/
+│   ├── storage-utils.js                  # storage key/正規化/legacy 抽出など background・sidepanel・config 共通ユーティリティ
+│   ├── config/
+│   │   ├── yaml-ast.js                   # JSON Pointer / YAML AST の行・列・範囲解決ユーティリティ
+│   │   ├── url-matching.js               # wildcard / regex URL パターン照合・正規化・ルールセット解決
+│   │   ├── schema-diagnostics.js         # JSON Schema (Ajv) エラーの日本語化・診断マッピング
+│   │   ├── diagnostics.js                # YAML 構文・スキーマ・意味検証・色検証・診断キャッシュ
+│   │   └── legacy-migration.js           # 旧形式（yamlConfig*）のエクスポート・新形式への自動移行
+│   ├── sidepanel/
+│   │   ├── state.js                      # サイドパネル状態管理・編集/適用可否判定・操作ロック
+│   │   ├── ui.js                         # DOM 操作・バナー表示・診断サマリー描画・エディタ初期化
+│   │   ├── storage-broker-client.js      # background ブローカー通信・直列化キュー・自己更新追跡・fail-closed フォールバック
+│   │   ├── tab-controller.js             # アクティブタブ取得・遷移/再読み込み検知・content.js 注入と通信
+│   │   ├── storage-sync.js               # YAML/選択状態保存・競合検出・デバウンス保存・storage.onChanged 同期
+│   │   └── recovery-migration-actions.js # 読込リカバリ・旧設定移行/エクスポート・競合解決のユーザー操作ハンドラ
 │   ├── editor/
 │   │   ├── codemirror-editor.js          # CodeMirror 6 構成（YAML ハイライト・lint・テーマ・キーマップ）とバンドルエントリ
 │   │   ├── yaml-editor-adapter.js        # 本番用 YamlEditorAdapter 実装

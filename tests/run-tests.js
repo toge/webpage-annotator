@@ -232,6 +232,39 @@ const loadValidationBundle = () => {
   return bundle;
 };
 
+const CONFIG_MODULE_PATHS = [
+  "src/config/yaml-ast.js",
+  "src/config/url-matching.js",
+  "src/config/schema-diagnostics.js",
+  "src/config/diagnostics.js",
+  "src/config/legacy-migration.js",
+];
+
+const SIDEPANEL_MODULE_PATHS = [
+  "src/sidepanel/state.js",
+  "src/sidepanel/ui.js",
+  "src/sidepanel/storage-broker-client.js",
+  "src/sidepanel/tab-controller.js",
+  "src/sidepanel/storage-sync.js",
+  "src/sidepanel/recovery-migration-actions.js",
+];
+
+const loadConfigModulesIntoWindow = (mockWindow, mockDocument, mockCSS) => {
+  for (const relPath of CONFIG_MODULE_PATHS) {
+    const modSource = readTextFile(relPath);
+    const modFn = new Function("window", "document", "CSS", modSource);
+    modFn(mockWindow, mockDocument, mockCSS);
+  }
+};
+
+const loadSidepanelModulesIntoWindow = (mockWindow, mockDocument, mockCSS, mockChrome) => {
+  for (const relPath of SIDEPANEL_MODULE_PATHS) {
+    const modSource = readTextFile(relPath);
+    const modFn = new Function("window", "document", "CSS", "chrome", modSource);
+    modFn(mockWindow, mockDocument, mockCSS, mockChrome);
+  }
+};
+
 const createConfigEnv = (jsyaml, options = {}) => {
   const mockWindow = { jsyaml };
   if (options.disableValidationBundle !== true) {
@@ -250,6 +283,13 @@ const createConfigEnv = (jsyaml, options = {}) => {
       : {
           supports: (_prop, value) => /^#[0-9a-fA-F]{3,6}$/.test(value) || value === "red" || value === "blue",
         };
+
+  if (options.disableStorageUtils !== true) {
+    const storageSource = readTextFile("src/storage-utils.js");
+    const storageFn = new Function("window", "document", storageSource);
+    storageFn(mockWindow, mockDocument);
+    loadConfigModulesIntoWindow(mockWindow, mockDocument, mockCSS);
+  }
 
   const source = readTextFile("config.js");
   const fn = new Function("window", "document", "CSS", source);
@@ -350,6 +390,13 @@ const createSharedStorageHub = (options = {}) => {
   const bgGlobal = {};
   const bgSource = readTextFile("background.js");
   if (options.disableImportScripts === true) {
+    // importScripts自体が使えない環境を再現する。共有ストレージユーティリティは
+    // テスト側で事前ロード済みにして渡せる（disableStorageUtils で欠落も再現可能）。
+    if (options.disableStorageUtils !== true) {
+      const storageSource = readTextFile("src/storage-utils.js");
+      const storageFn = new Function("globalThis", "self", storageSource);
+      storageFn(bgGlobal, bgGlobal);
+    }
     const bgFn = new Function("chrome", "globalThis", bgSource);
     bgFn(bgChrome, bgGlobal);
   } else {
@@ -660,6 +707,12 @@ const createSidepanelEnv = (
     mockWindow.__webpageAnnotatorValidation = options.validationBundle || loadValidationBundle();
   }
 
+  const storageSource = readTextFile("src/storage-utils.js");
+  const storageFn = new Function("window", "document", storageSource);
+  storageFn(mockWindow, mockDocument);
+
+  loadConfigModulesIntoWindow(mockWindow, mockDocument, mockCSS);
+
   const configSource = readTextFile("config.js");
   const configFn = new Function("window", "document", "CSS", configSource);
   configFn(mockWindow, mockDocument, mockCSS);
@@ -671,6 +724,8 @@ const createSidepanelEnv = (
     const editorAdapterFn = new Function("window", "document", editorAdapterSource);
     editorAdapterFn(mockWindow, mockDocument);
   }
+
+  loadSidepanelModulesIntoWindow(mockWindow, mockDocument, mockCSS, mockChrome);
 
   const source = readTextFile("sidepanel.js");
   const fn = new Function("window", "document", "CSS", "chrome", source);
@@ -2570,6 +2625,23 @@ test("sidepanel: クリアボタン押下で CLEAR_ANNOTATIONS を送信する",
     "オーバーレイをクリアしました。",
     "クリア完了メッセージが表示されるべき"
   );
+});
+
+test("config: 色検証手段がない環境では不正色でも警告を出さず値を保持する（fail-openではなく判定不能として受理）", () => {
+  const { config } = createConfigEnv(jsyaml, { document: null, CSS: null });
+  const result = config.parseAndValidateConfig([
+    'version: "1.0"',
+    "pages:",
+    '  - name: "P"',
+    '    url_pattern: "*"',
+    "    rulesets:",
+    '      - name: "R"',
+    "        rules:",
+    '          - selector: "a"',
+    '            color: "definitely-not-a-css-color"',
+  ].join("\n"));
+  assertEqual(result.pages[0].rulesets[0].rules[0].color, "definitely-not-a-css-color", "判定不能時は色値を保持するべき");
+  assertEqual(result.pages[0].rulesets[0].warnings.length, 0, "判定不能時は不正色警告を出さないべき");
 });
 
 test("config: color の非文字列（配列・数値・真偽値・オブジェクト）は暗黙変換せず警告＋デフォルト色にする", () => {
@@ -7558,6 +7630,8 @@ test("background: 検証環境不足(config.jsまたはjs-yaml欠落)時は非�
   // jsyaml のみ存在し config.js が欠落した不完全環境でも fail-open しないことを直接確認
   const partialGlobal = { jsyaml };
   const bgSource = readTextFile("background.js");
+  const storageSource = readTextFile("src/storage-utils.js");
+  new Function("globalThis", "self", storageSource)(partialGlobal, partialGlobal);
   const partialSets = [];
   const partialChrome = {
     storage: {
@@ -10248,12 +10322,19 @@ test("validation: lib/validation.bundle.js と sidepanel.html / background.js �
   assertEqual(/\bnew\s+Function\s*\(/.test(editorBundleSrc), false, "sidepanel-editor.bundle.js に new Function() を含まないべき");
 
   const validationScriptIdx = sidepanelHtml.indexOf('<script src="lib/validation.bundle.js"></script>');
+  const storageScriptIdx = sidepanelHtml.indexOf('<script src="src/storage-utils.js"></script>');
   const configScriptIdx = sidepanelHtml.indexOf('<script src="config.js"></script>');
   assertEqual(validationScriptIdx >= 0, true, "sidepanel.html は lib/validation.bundle.js を読み込むべき");
+  assertEqual(storageScriptIdx >= 0, true, "sidepanel.html は src/storage-utils.js を読み込むべき");
   assertEqual(
-    validationScriptIdx < configScriptIdx,
+    validationScriptIdx < storageScriptIdx,
     true,
-    "sidepanel.html は config.js より前に lib/validation.bundle.js を読み込むべき"
+    "sidepanel.html は storage-utils.js より前に lib/validation.bundle.js を読み込むべき"
+  );
+  assertEqual(
+    storageScriptIdx < configScriptIdx,
+    true,
+    "sidepanel.html は config.js より前に src/storage-utils.js を読み込むべき"
   );
   assertEqual(
     sidepanelHtml.includes("js-yaml.min.js"),
@@ -10264,6 +10345,19 @@ test("validation: lib/validation.bundle.js と sidepanel.html / background.js �
     backgroundSrc.includes('importScripts("lib/validation.bundle.js")'),
     true,
     "background.js は lib/validation.bundle.js を importScripts で読み込むべき"
+  );
+  assertEqual(
+    backgroundSrc.includes('importScripts("src/storage-utils.js")'),
+    true,
+    "background.js は src/storage-utils.js を importScripts で読み込むべき"
+  );
+  const bgValidationImportIdx = backgroundSrc.indexOf('importScripts("lib/validation.bundle.js")');
+  const bgStorageImportIdx = backgroundSrc.indexOf('importScripts("src/storage-utils.js")');
+  const bgConfigImportIdx = backgroundSrc.indexOf('importScripts("config.js")');
+  assertEqual(
+    bgValidationImportIdx < bgStorageImportIdx && bgStorageImportIdx < bgConfigImportIdx,
+    true,
+    "background.js は validation -> storage-utils -> config の順で importScripts するべき"
   );
 });
 
@@ -10841,6 +10935,161 @@ test("editor: CodeMirror バンドルが @codemirror/lint の setDiagnostics と
     setDiagnostics(emptyState, [{ from: 0, to: 0, severity: "error", message: "YAMLを入力してください。" }])
   ).state;
   assertEqual(diagnosticCount(emptyState), 1, "空文書でも [0,0] point diagnostic が保持されるべき");
+});
+
+test("architecture: config.js / sidepanel.js の分離モジュールが sidepanel.html・background.js で正しい順序かつ MV3 CSP 準拠で読み込まれる", () => {
+  const sidepanelHtml = readTextFile("sidepanel.html");
+  const backgroundSrc = readTextFile("background.js");
+
+  const expectedSidepanelOrder = [
+    "lib/validation.bundle.js",
+    "src/storage-utils.js",
+    ...CONFIG_MODULE_PATHS,
+    "config.js",
+    "lib/sidepanel-editor.bundle.js",
+    ...SIDEPANEL_MODULE_PATHS,
+    "sidepanel.js",
+  ];
+  let prevIdx = -1;
+  for (const relPath of expectedSidepanelOrder) {
+    const tag = `<script src="${relPath}"></script>`;
+    const idx = sidepanelHtml.indexOf(tag);
+    assertEqual(idx >= 0, true, `sidepanel.html に ${tag} が含まれるべき`);
+    assertEqual(
+      idx > prevIdx,
+      true,
+      `sidepanel.html で ${relPath} は依存先より後ろに読み込まれるべき`
+    );
+    prevIdx = idx;
+  }
+
+  const expectedBgOrder = [
+    "lib/validation.bundle.js",
+    "src/storage-utils.js",
+    ...CONFIG_MODULE_PATHS,
+    "config.js",
+  ];
+  let prevBgIdx = -1;
+  for (const relPath of expectedBgOrder) {
+    const call = `importScripts("${relPath}")`;
+    const idx = backgroundSrc.indexOf(call);
+    assertEqual(idx >= 0, true, `background.js に ${call} が含まれるべき`);
+    assertEqual(
+      idx > prevBgIdx,
+      true,
+      `background.js で ${relPath} は依存先より後ろに importScripts されるべき`
+    );
+    prevBgIdx = idx;
+  }
+
+  const allModuleFiles = [
+    "src/storage-utils.js",
+    ...CONFIG_MODULE_PATHS,
+    "config.js",
+    ...SIDEPANEL_MODULE_PATHS,
+    "sidepanel.js",
+    "background.js",
+  ];
+  for (const relPath of allModuleFiles) {
+    const src = readTextFile(relPath);
+    assertEqual(/\beval\s*\(/.test(src), false, `${relPath} に eval() を含まないべき`);
+    assertEqual(/\bnew\s+Function\s*\(/.test(src), false, `${relPath} に new Function() を含まないべき`);
+  }
+});
+
+test("modules: src/config/* および src/sidepanel/* の分離モジュールを単体インスタンス化・検証できる", () => {
+  // 1) src/config/yaml-ast.js & src/config/url-matching.js の単体利用
+  const modWin = {};
+  new Function("window", readTextFile("src/config/yaml-ast.js"))(modWin);
+  new Function("window", readTextFile("src/config/url-matching.js"))(modWin);
+  const yamlAst = modWin.__webpageAnnotatorYamlAst;
+  const urlMatching = modWin.__webpageAnnotatorUrlMatching;
+
+  assertEqual(
+    yamlAst.buildJsonPointer(["pages", 0, "a/b", "c~d"]),
+    "/pages/0/a~1b/c~0d",
+    "JSON Pointer のエスケープが正しく行われるべき"
+  );
+  assertDeepEqual(
+    yamlAst.decodeJsonPointer("/pages/0/a~1b/c~0d"),
+    ["pages", "0", "a/b", "c~d"],
+    "JSON Pointer のデコードが正しく行われるべき"
+  );
+  assertDeepEqual(
+    urlMatching.getUrlMatchCandidates("https://example.com/area"),
+    ["https://example.com/area", "https://example.com/area/"],
+    "末尾スラッシュ候補が生成されるべき"
+  );
+  assertEqual(urlMatching.isCatchAllPattern("*", "wildcard"), true, "wildcard catch-all 判定");
+  assertEqual(urlMatching.isCatchAllPattern(".*", "wildcard"), false, "wildcard では .* は catch-all でない");
+
+  // 2) src/sidepanel/state.js の状態判定と操作ロック
+  const spWin = {};
+  new Function("window", readTextFile("src/sidepanel/state.js"))(spWin);
+  const stateStore = spWin.__webpageAnnotatorSidepanelState.createSidepanelState({
+    initialGeneration: "initial",
+  });
+  assertEqual(stateStore.isEditingAllowed(), false, "初期 loading 状態では編集不可");
+  stateStore.state.storageState = spWin.__webpageAnnotatorSidepanelState.STORAGE_STATE_READY;
+  assertEqual(stateStore.isEditingAllowed(), true, "ready 状態では編集可");
+  let syncCalls = 0;
+  const token1 = stateStore.beginOperation(() => {
+    syncCalls += 1;
+  });
+  assertEqual(token1 !== null, true, "最初の操作ロックを取得できるべき");
+  assertEqual(stateStore.beginOperation(() => {}), null, "多重操作ロックは拒否されるべき");
+  assertEqual(stateStore.canApply(), false, "操作中 (isBusy) は適用不可");
+  stateStore.endOperation(token1, () => {
+    syncCalls += 1;
+  });
+  assertEqual(stateStore.state.isBusy, false, "ロック解除後に isBusy が false に戻るべき");
+  assertEqual(syncCalls, 2, "ロック取得・解放時に syncControlStates が呼ばれるべき");
+
+  // 3) src/sidepanel/storage-broker-client.js の自己更新追跡と fail-closed フォールバック
+  new Function("window", readTextFile("src/storage-utils.js"))(spWin);
+  new Function("window", readTextFile("src/sidepanel/storage-broker-client.js"))(spWin);
+  const brokerClient = spWin.__webpageAnnotatorStorageBrokerClient.createStorageBrokerClient({
+    chromeApi: {
+      storage: { local: { get: async () => ({}) } },
+      runtime: {},
+    },
+    storageApi: spWin.__webpageAnnotatorStorage,
+    configApi: { DEFAULT_YAML: MULTI_PAGE_YAML, parseAndValidateConfig: () => ({}) },
+    getExternalStorageChangeSeq: () => 0,
+    panelInstanceId: "unit-panel",
+  });
+  const mutId = brokerClient.createMutationId();
+  assertEqual(mutId, "mut-unit-panel-1", "mutationId が連番採番されるべき");
+  let fallbackRes = null;
+  brokerClient
+    .sendStorageRequest({
+      type: "STORAGE_UPDATE_YAML",
+      yaml: MULTI_PAGE_YAML,
+      expectedGeneration: "initial",
+      expectedRevision: 0,
+    })
+    .then((res) => {
+      fallbackRes = res;
+    });
+  flushMicrotasks();
+  assertEqual(fallbackRes && fallbackRes.ok, false, "ブローカー不在時の更新は fail-closed で拒否されるべき");
+  assertEqual(fallbackRes && fallbackRes.code, "STORAGE_ERROR", "fail-closed 時は STORAGE_ERROR を返すべき");
+
+  // 4) src/sidepanel/tab-controller.js のエラー整形とナビゲーション世代管理
+  new Function("window", readTextFile("src/sidepanel/tab-controller.js"))(spWin);
+  const tabController = spWin.__webpageAnnotatorTabController.createTabController({
+    chromeApi: {},
+    storageApi: spWin.__webpageAnnotatorStorage,
+    stateStore,
+    ui: { updateSelectionUi: () => {}, showError: () => {}, showStatus: () => {}, showWarning: () => {} },
+  });
+  assertEqual(tabController.getTabNavGeneration(42), 0, "未登録タブのナビゲーション世代は 0");
+  assertEqual(tabController.bumpTabNavGeneration(42, "https://example.com/", "doc-1"), 1, "世代がインクリメントされるべき");
+  assertEqual(
+    tabController.formatTabError(new Error("Cannot access a chrome:// URL")).includes("保護されたページ"),
+    true,
+    "chrome:// アクセスエラーをユーザー向け日本語メッセージへ整形するべき"
+  );
 });
 
 let passed = 0;
